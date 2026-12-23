@@ -135,6 +135,8 @@ pub fn Sketch.marshal_binary(sk: Sketch) -> Vec<u8> {
 /// The format doesn't say where it ends, and `unmarshal_binary` rejects anything after it, so store the length
 /// if you add more. Sketches that counted the same items can still have different bytes.
 pub fn Sketch.append_binary(sk: Sketch, mut out: std.bytes.Bytes) {
+    // Growing the buffer after the header made some dense saves seven times slower.
+    out.reserve(8 + sk.regs.len())
     out.push_byte(2)
     out.push_byte(sk.p)
     out.push_byte(0)
