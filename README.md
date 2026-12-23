@@ -71,6 +71,20 @@ Write these differently:
 
 A copy from `.clone()` can save its newest items in a different order than Go's `Clone` does. Both versions read either order.
 
+## Upgrading from v0.1
+
+Only code that handles errors has to change. The kinds of error have the same names, but they moved from the error itself to its `kind`:
+
+```blood
+// v0.1
+if (try sk.merge(other)) is .Err(.PrecisionMismatch) { return "different precisions" }
+
+// Now
+if (try sk.merge(other)) is .Err(e) && e.kind == .PrecisionMismatch { return "$e" }
+```
+
+The same goes for `new_sketch` and `unmarshal_binary`. Saved sketches load as before.
+
 ## Credit and license
 
 The design, the algorithms, the file format and most of the tests and benchmarks come from axiomhq/hyperloglog, at commit `2543215`. It builds on work by others:
