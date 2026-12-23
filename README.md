@@ -7,7 +7,7 @@ A sketch counts how many different items it has seen without storing them. The d
 ## Try it
 
 1. Make a project: `blood new app && cd app`
-2. Add the package: `blood pkg add github:seiflotfy/blood-hyperloglog@v0.2.0 --name hyperloglog`
+2. Add the package: `blood pkg add github:seiflotfy/blood-hyperloglog@v0.2.1 --name hyperloglog`
 3. Replace `main.blood` with this:
 
    ```blood
@@ -42,18 +42,19 @@ You should see:
 
 ## Speed next to Go
 
-Blood was faster in 64 of the 65 benchmarks both versions share. The other one, writing a dense sketch into a reused buffer, was 17% slower.
+Blood was faster in 63 of the 65 benchmarks both versions share. Filling and resetting a dense sketch was even, and writing a dense sketch into a reused buffer was 22% slower.
 
 | Benchmark | Blood | Go |
 |---|---|---|
-| Insert one item, dense | 3.1 ns | 4.0 ns |
-| Fill a new sketch with 100,000 items | 3.5 ms | 9.3 ms |
-| Fill a new sketch with 100 million items | 167 ms | 505 ms |
+| Insert one item, dense | 1.4 ns | 3.9 ns |
+| Fill a new sketch with 100,000 items | 3.1 ms | 7.0 ms |
+| Fill a new sketch with 100 million items | 128 ms | 403 ms |
 | Estimate, dense | 10 µs | 14 µs |
-| Merge two sketches of 10,000 items | 12 µs | 70 µs |
-| Write a dense sketch into a reused buffer | 893 ns | 761 ns |
+| Merge two sketches of 10,000 items | 13 µs | 67 µs |
+| Save a dense sketch | 291 ns | 976 ns |
+| Write a dense sketch into a reused buffer | 884 ns | 722 ns |
 
-These are the best of three runs on an Apple M4 with Blood 0.0.19 and Go 1.26.5. Random items differ between the two versions, but their number and size match.
+These are the best of at least four rounds on an Apple M4 with Blood 0.0.19 and Go 1.26.5. Random items differ between the two versions, but their number and size match.
 
 For your own numbers, run `blood bench` in a checkout of this repo.
 
