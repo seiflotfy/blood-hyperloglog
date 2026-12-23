@@ -7,7 +7,7 @@ A sketch counts how many different items it has seen without storing them. The d
 ## Try it
 
 1. Make a project: `blood new app && cd app`
-2. Add the package: `blood pkg add github:seiflotfy/blood-hyperloglog@v0.1.0 --name hyperloglog`
+2. Add the package: `blood pkg add github:seiflotfy/blood-hyperloglog@v0.2.0 --name hyperloglog`
 3. Replace `main.blood` with this:
 
    ```blood
@@ -42,12 +42,13 @@ You should see:
 
 ## Speed next to Go
 
-Blood was faster in 63 of the 64 benchmarks both versions share. The other one, writing a dense sketch into a reused buffer, was 17% slower.
+Blood was faster in 64 of the 65 benchmarks both versions share. The other one, writing a dense sketch into a reused buffer, was 17% slower.
 
 | Benchmark | Blood | Go |
 |---|---|---|
 | Insert one item, dense | 3.1 ns | 4.0 ns |
 | Fill a new sketch with 100,000 items | 3.5 ms | 9.3 ms |
+| Fill a new sketch with 100 million items | 167 ms | 505 ms |
 | Estimate, dense | 10 µs | 14 µs |
 | Merge two sketches of 10,000 items | 12 µs | 70 µs |
 | Write a dense sketch into a reused buffer | 893 ns | 761 ns |
@@ -66,7 +67,7 @@ Write these differently:
 - `insert` takes a `str` or bytes.
 - `append_binary` adds to a `std.bytes.Bytes` and returns nothing.
 - `marshal_binary` can't fail, because every sketch has a valid precision.
-- Errors are variants of `hyperloglog.Error`, such as `.TooShort`, without Go's message about where the input went wrong.
+- To tell errors apart, compare `e.kind` with a variant such as `.TooShort`, where Go uses `errors.Is`. `"$e"` is Go's message, word for word.
 
 A copy from `.clone()` can save its newest items in a different order than Go's `Clone` does. Both versions read either order.
 

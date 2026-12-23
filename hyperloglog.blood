@@ -19,9 +19,17 @@ pub struct Sketch {
     priv regs: Vec<u8>
 }
 
-/// Why a function failed.
+/// Why a function failed. Shown in text, it is Go's error message.
+@derive(Eq)
+pub struct Error {
+    pub kind: Error.Kind
+    /// What was wrong and where, in the same words as Go.
+    pub message: str
+}
+
+/// The kinds of failure, one for each of Go's error values.
 @derive(Copy, Eq, Show)
-pub enum Error {
+pub enum Error.Kind {
     /// The input ended early.
     TooShort
     /// The input's version is neither 1 nor 2.
@@ -32,6 +40,10 @@ pub enum Error {
     InvalidData
     /// The two sketches have different precisions.
     PrecisionMismatch
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut s: str) { s.push(e.message) }
 }
 
 /// Creates a sketch of precision 14, which takes up to about 16 KB and is usually within 2% of the true count.
@@ -51,7 +63,7 @@ pub fn Sketch.new16_no_sparse() -> Sketch { empty(16, false) }
 
 /// Creates a sketch with `2^precision` registers. `precision` must be from 4 to 18.
 pub fn Sketch.new_sketch(precision: u8, sparse: bool) -> Sketch fails { Error } {
-    check_precision(precision)?
+    if !valid_precision(precision) { fail Error { kind: .InvalidPrecision, message: reason(.InvalidPrecision) } }
     empty(precision, sparse)
 }
 
@@ -60,7 +72,9 @@ pub fn Sketch.is_sparse(sk: Sketch) -> bool { sk.regs.is_empty() }
 
 /// Adds everything counted by `other`. Fails and changes nothing if the precisions differ.
 pub fn Sketch.merge(mut sk: Sketch, other: Sketch) fails { Error } {
-    if sk.p != other.p { fail .PrecisionMismatch }
+    if sk.p != other.p {
+        fail error(.PrecisionMismatch, "cannot merge precision ${sk.p} with precision ${other.p}")
+    }
     if sk.is_sparse() && other.is_sparse() {
         other.tmp_set.each { key => { let _ = sk.tmp_set.add(key) } }
         other.sparse_list.each { key => { let _ = sk.tmp_set.add(key) } }
@@ -148,41 +162,55 @@ pub fn Sketch.append_binary(sk: Sketch, mut out: std.bytes.Bytes) {
 /// registers and the registers. Numbers after the first four bytes are 4 bytes long, highest first. Version 1
 /// ignores the number of registers and packs two registers to a byte.
 pub fn Sketch.unmarshal_binary(mut sk: Sketch, bytes: [u8]) fails { Error } {
-    if bytes.len() < 8 { fail .TooShort }
+    if bytes.len() < 8 { fail error(.TooShort, "header needs 8 bytes, have ${bytes.len()}") }
     let version = bytes[0]
     let p = bytes[1]
     let bias = bytes[2]
-    if version != 1 && version != 2 { fail .InvalidVersion }
-    if bytes[3] > 1 || (version == 2 && bias != 0) { fail .InvalidData }
-    check_precision(p)?
+    if version != 1 && version != 2 { fail error(.InvalidVersion, "version $version") }
+    if bytes[3] > 1 { fail error(.InvalidData, "header byte 3 = ${bytes[3]}") }
+    if version == 2 && bias != 0 { fail error(.InvalidData, "header byte 2 = $bias for version 2") }
+    if !valid_precision(p) { fail error(.InvalidPrecision, "precision $p") }
 
     let size = std.bytes.load_u32_be(bytes, 4).to_u64()
     let rest = bytes[8..bytes.len()]
     let m = registers(p)
     if bytes[3] == 1 {
-        if rest.len() < 4 * size { fail .TooShort }
-        if size > m { fail .InvalidData }
+        let list_at = 8 + 4 * size
+        if bytes.len() < list_at {
+            fail error(.TooShort, "tmp set of $size keys needs $list_at bytes, have ${bytes.len()}")
+        }
+        if size > m { fail error(.InvalidData, "tmp set count $size exceeds register count $m") }
         let tmp_set = KeySet.with_room(size)
         for i in 0..size {
             let key = std.bytes.load_u32_be(rest, 4 * i)
-            check_key(key, p)?
+            if !valid_key(key, p) { fail key_error("tmp set key at offset ${8 + 4 * i}", key, p) }
             let _ = tmp_set.add(key)
         }
-        let sparse_list = read_list(rest[4 * size..rest.len()], p)?
+        let sparse_list = try { read_list(bytes[list_at..bytes.len()], p)? } catch {
+            Error { kind, message } => {
+                fail Error { kind, message: "hyperloglog: compressed list at offset $list_at: $message" }
+            }
+        }
         sk = Sketch { p, tmp_set, sparse_list, regs: [] }
         return
     }
 
-    if version == 2 && size != m { fail .InvalidData }
-    check_len(rest.len(), if version == 1 { m / 2 } else { m })?
+    if version == 1 {
+        check_len("v1 dense registers at offset 8", rest.len(), m / 2)?
+    } else {
+        if size != m { fail error(.InvalidData, "dense register count $size, want m = $m") }
+        check_len("dense registers at offset 8", rest.len(), m)?
+    }
     let regs: Vec<u8> = []
     if version == 1 {
         regs.reserve(m)
-        for pair in rest {
-            for half in [pair >> 4, pair & 15] {
+        for i in 0..rest.len() {
+            for half in [rest[i] >> 4, rest[i] & 15] {
                 // At most 15 + 255, so check it before it goes back into a byte.
                 let rho = half.to_u64() + bias.to_u64()
-                if rho > max_rho(p) { fail .InvalidData }
+                if rho > max_rho(p) {
+                    fail error(.InvalidData, "v1 register ${regs.len()} = $rho at offset ${8 + i}, max ${max_rho(p)}")
+                }
                 regs.push(rho.to_u8())
             }
         }
@@ -190,7 +218,13 @@ pub fn Sketch.unmarshal_binary(mut sk: Sketch, bytes: [u8]) fails { Error } {
         // Checking only the highest lets the loop vectorize.
         let highest: u8 = 0
         for rho in rest { highest = std.num.max(highest, rho) }
-        if highest.to_u64() > max_rho(p) { fail .InvalidData }
+        if highest.to_u64() > max_rho(p) {
+            for i in 0..rest.len() {
+                if rest[i].to_u64() > max_rho(p) {
+                    fail error(.InvalidData, "register $i = ${rest[i]}, max ${max_rho(p)}")
+                }
+            }
+        }
         regs.push_bytes(rest)
     }
     sk = Sketch { p, tmp_set: KeySet.with_room(0), sparse_list: KeyList {}, regs }
@@ -213,11 +247,27 @@ priv fn empty(p: u8, sparse: bool) -> Sketch {
     }
 }
 
-priv fn check_precision(p: u8) fails { Error } { if p < 4 || p > 18 { fail .InvalidPrecision } }
+/// Go's text for each kind, which ends the message of every error of that kind.
+priv fn reason(kind: Error.Kind) -> str {
+    match kind {
+        .TooShort => "too short binary"
+        .InvalidVersion => "unknown serialization version"
+        .InvalidPrecision => "p has to be >= 4 and <= 18"
+        .InvalidData => "invalid binary data"
+        .PrecisionMismatch => "precisions must be equal"
+    }
+}
 
-priv fn check_len(have: u64, want: u64) fails { Error } {
-    if have < want { fail .TooShort }
-    if have > want { fail .InvalidData }
+priv fn error(kind: Error.Kind, detail: str) -> Error {
+    Error { kind, message: "hyperloglog: $detail: ${reason(kind)}" }
+}
+
+priv fn valid_precision(p: u8) -> bool { p >= 4 && p <= 18 }
+
+/// Fails unless `what`, the last part of the input, is exactly `want` bytes long.
+priv fn check_len(what: str, have: u64, want: u64) fails { Error } {
+    if have < want { fail error(.TooShort, "$what need $want bytes, have $have") }
+    if have > want { fail error(.InvalidData, "$what need $want bytes, ${have - want} bytes follow them") }
 }
 
 /// The number of registers, `m`.
@@ -341,10 +391,20 @@ priv fn decode_hash(key: u32, p: u8) -> (u64, u8) {
     }
 }
 
-/// Fails if `key` stands for a value no register can have.
-priv fn check_key(key: u32, p: u8) fails { Error } {
+/// Whether `key` stands for a value that a register can have.
+@inline
+priv fn valid_key(key: u32, p: u8) -> bool {
     let (_, rho) = decode_hash(key, p)
-    if rho.to_u64() > max_rho(p) { fail .InvalidData }
+    rho.to_u64() <= max_rho(p)
+}
+
+/// The error for a key that isn't valid. `place` says where it is.
+priv fn key_error(place: str, key: u32, p: u8) -> Error {
+    let (_, rho) = decode_hash(key, p)
+    let digits: Vec<u8> = []
+    digits.push_u32_be(key)
+    let inner = error(.InvalidData, "sparse key 0x${std.enc.hex_str(digits)} decodes to rho $rho, max ${max_rho(p)}")
+    Error { kind: .InvalidData, message: "hyperloglog: $place: ${inner.message}" }
 }
 
 @inline
@@ -474,24 +534,43 @@ priv fn read_varint(bytes: [u8], mut at: u64) -> Option<u32> {
 
 /// Reads a `KeyList` that fills `bytes`, and checks that it agrees with its own count and last key.
 priv fn read_list(bytes: [u8], p: u8) -> KeyList fails { Error } {
-    if bytes.len() < 12 { fail .TooShort }
+    if bytes.len() < 12 {
+        fail error(.TooShort, "compressed list header needs 12 bytes, have ${bytes.len()}")
+    }
     let count = std.bytes.load_u32_be(bytes, 0)
     let last = std.bytes.load_u32_be(bytes, 4)
     let stream = bytes[12..bytes.len()]
-    check_len(stream.len(), std.bytes.load_u32_be(bytes, 8).to_u64())?
-    if count >= SPARSE_SLOTS { fail .InvalidData }
+    let size = stream.len()
+    check_len("compressed list stream", size, std.bytes.load_u32_be(bytes, 8).to_u64())?
+    if count >= SPARSE_SLOTS { fail error(.InvalidData, "compressed list count $count >= $SPARSE_SLOTS") }
+    if count == 0 && (size != 0 || last != 0) {
+        fail error(.InvalidData, "empty compressed list has size $size and last $last")
+    }
+    // Each key takes 1 to 5 bytes.
+    if size < count.to_u64() || size > 5 * count.to_u64() {
+        fail error(.InvalidData, "compressed list of $count entries has impossible stream size $size")
+    }
 
     let at: u64 = 0
     let entries: u32 = 0
-    let key: u64 = 0
-    while at < stream.len() {
-        let .Some(step) = read_varint(stream, mut at) else { fail .InvalidData }
-        key += step.to_u64()
-        if (entries > 0 && step == 0) || key > std.u32.MAX.to_u64() { fail .InvalidData }
-        check_key(key.to_u32(), p)?
+    let key: u32 = 0
+    while at < size {
+        let from = at
+        let .Some(step) = read_varint(stream, mut at) else {
+            fail error(.InvalidData, "compressed list varint at compressed-list offset $from is malformed")
+        }
+        if entries > 0 && (step == 0 || step > std.u32.MAX - key) {
+            fail error(
+                .InvalidData,
+                "compressed list delta $entries at compressed-list offset $from does not increase the key past $key",
+            )
+        }
+        key += step
+        if !valid_key(key, p) { fail key_error("compressed-list offset $from", key, p) }
         entries += 1
     }
-    if entries != count || key != last.to_u64() { fail .InvalidData }
+    if entries != count { fail error(.InvalidData, "compressed list count $count, decoded $entries entries") }
+    if key != last { fail error(.InvalidData, "compressed list last $last, decoded $key") }
     let list = KeyList { count, last }
     list.bytes.push_bytes(stream)
     list

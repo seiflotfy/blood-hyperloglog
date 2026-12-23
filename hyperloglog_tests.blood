@@ -17,10 +17,10 @@ priv fn sketch(p: u8, sparse: bool) -> hyperloglog.Sketch fails { hyperloglog.Er
     hyperloglog.Sketch.new_sketch(p, sparse)?
 }
 
-/// The error from reading `bytes`, if any.
-priv fn error(bytes: [u8]) -> Option<hyperloglog.Error> {
+/// The kind of error from reading `bytes`, if any.
+priv fn error(bytes: [u8]) -> Option<hyperloglog.Error.Kind> {
     let sk = hyperloglog.Sketch.new()
-    (try sk.unmarshal_binary(bytes)).err()
+    if (try sk.unmarshal_binary(bytes)) is .Err(e) { .Some(e.kind) } else { .None }
 }
 
 /// A copy of `sk`, by writing and reading it.
@@ -134,11 +134,11 @@ test "TestSumAndZerosMatchesMathPow, TestEstimateExactAcrossOperations: estimate
     }
 }
 
-test "TestHLL_CardinalityHashed, TestHLL_Merge_Complex, TestHLL_Marshal_Unmarshal_Count: estimates stay within 2%" {
+test "TestHLL_CardinalityHashed, TestHLL_Merge_Complex: estimates of up to 10,500,001 items are as in Go" {
     let all = hyperloglog.Sketch.new()
     let even = hyperloglog.Sketch.new()
     let checked: u64 = 10
-    for i in 1..=500_000 {
+    for i in 1..=10_000_001 {
         all.insert("flow-$i")
         if i % 2 == 0 { even.insert("flow-$i") }
         if i == checked {
@@ -146,14 +146,29 @@ test "TestHLL_CardinalityHashed, TestHLL_Merge_Complex, TestHLL_Marshal_Unmarsha
             checked *= 5
         }
     }
-    assert near(all.estimate(), 500_000, 2) && near(even.estimate(), 250_000, 2)
+    assert all.estimate() == 10_099_191 && even.estimate() == 5_004_961
     even.merge(all)?
-    assert even.estimate() == all.estimate()
-    let read = round_trip(even)?
-    assert read.estimate() == all.estimate()
-    insert_range(mut read, "stream-", 0, 100_000)
-    read.merge(hyperloglog.Sketch.new())?
-    assert near(read.estimate(), 600_000, 2)
+    assert even.estimate() == 10_099_191
+    insert_range(mut even, "stream-", 1, 500_001)
+    even.merge(hyperloglog.Sketch.new())?
+    assert even.estimate() == 10_599_126
+}
+
+test "TestHLL_Marshal_Unmarshal_Count: two million random items, saved and loaded halfway" {
+    let sk = sketch(16, true)?
+    let state: u64 = 88_172_645_463_325_252
+    let item = std.bytes.Bytes.new()
+    for half in 1u64..3 {
+        for _ in 0..1_000_000 {
+            item.clear()
+            item.push_u64_le(draw(mut state))
+            sk.insert(item)
+        }
+        let estimate = sk.estimate()
+        assert near(estimate, half * 1_000_000, 1)
+        sk = round_trip(sk)?
+        assert sk.estimate() == estimate
+    }
 }
 
 test "TestHLL_Add_NoSparse, TestHLL_toNormal: registers hold the longest run of zeros" {
@@ -191,9 +206,11 @@ test "TestHLL_EncodeDecode" {
     }
 }
 
-test "TestSparseEncodeDecode: sparse and dense sketches agree on every hash" {
+test "TestSparseEncodeDecode: sparse and dense sketches agree on a million hashes" {
     let state: u64 = 88_172_645_463_325_252
-    for p in 4u8..19 {
+    for batch in 0..500 {
+        // 14, as in Go, for half the batches. The rest go through every precision.
+        let p: u8 = if batch % 2 == 0 { 14 } else { (4 + batch / 2 % 15).to_u8() }
         let sparse = sketch(p, true)?
         let dense = sketch(p, false)?
         for i in 0..2000 {
@@ -219,14 +236,17 @@ test "TestHLL_Cardinality, TestHLL_Add_Hash" {
     assert sk.estimate() == 12
 }
 
-test "TestHLL_Merge_Error, TestHLL_Error" {
+test "TestHLL_Merge_Error, TestHLL_Error: errors are as in Go" {
     let sk = sketch(16, true)?
     sk.insert("a")
-    assert (try sk.merge(sketch(10, true)?)).err() == .Some(.PrecisionMismatch)
+    let .Err(e) = try sk.merge(sketch(10, true)?) else { return std.test.fail_msg("merged") }
+    assert e.kind == .PrecisionMismatch
+    assert "$e" == "hyperloglog: cannot merge precision 16 with precision 10: precisions must be equal"
     assert sk.estimate() == 1
     for (p, valid) in [(0u8, false), (3, false), (4, true), (18, true), (19, false), (255, false)] {
         let made = try hyperloglog.Sketch.new_sketch(p, true)
         assert made.is_ok() == valid
+        if made is .Err(e) { assert e.kind == .InvalidPrecision && "$e" == "p has to be >= 4 and <= 18" }
     }
 }
 
@@ -245,23 +265,32 @@ test "TestHLL_Merge_Sparse" {
 }
 
 test "TestHLL_Merge_Order: every mix of sparse and dense merges the same both ways" {
-    for first in [100u64, 1000, 10_000, 50_000] {
-        for second in [100u64, 1000, 10_000, 50_000] {
-            let a = hyperloglog.Sketch.new()
-            let b = hyperloglog.Sketch.new()
-            insert_range(mut a, "a", 0, first)
-            insert_range(mut b, "b", 0, second)
-            let together = a.clone()
-            insert_range(mut together, "b", 0, second)
-            a.merge(b)?
-            insert_range(mut b, "a", 0, first)
-            assert a.estimate() == b.estimate() && a.estimate() == together.estimate()
+    let counts: [u64; 5] = [100, 1000, 10_000, 100_000, 1_000_000]
+    let a: Vec<hyperloglog.Sketch> = []
+    let b: Vec<hyperloglog.Sketch> = []
+    for count in counts {
+        a.push(hyperloglog.Sketch.new())
+        insert_range(mut a[a.len() - 1], "a", 0, count)
+        b.push(hyperloglog.Sketch.new())
+        insert_range(mut b[b.len() - 1], "b", 0, count)
+    }
+    for i in 0..5 {
+        for j in 0..5 {
+            let ab = hyperloglog.Sketch.new()
+            ab.merge(a[i])?
+            ab.merge(b[j])?
+            let ba = hyperloglog.Sketch.new()
+            ba.merge(b[j])?
+            ba.merge(a[i])?
+            let inserted = a[i].clone()
+            insert_range(mut inserted, "b", 0, counts[j])
+            assert ab.estimate() == ba.estimate() && ab.estimate() == inserted.estimate()
         }
     }
 }
 
 test "TestHLL_Add_Out_Of_Order" {
-    for size in [100u64, 1000, 10_000, 50_000] {
+    for size in [100u64, 1000, 10_000, 100_000, 1_000_000] {
         let up = hyperloglog.Sketch.new()
         let down = hyperloglog.Sketch.new()
         for i in 0..size {
@@ -304,12 +333,28 @@ test "TestHLL_Unmarshal_ReplacesReceiver, TestUnmarshalBinary_DenseIntoFreshSpar
     assert sk.is_sparse() && sk.estimate() == 0
 }
 
+test "TestHLL_Unmarshal_V2_CopiesInput" {
+    for sparse in [true, false] {
+        let sk = sketch(16, sparse)?
+        insert_range(mut sk, "a", 0, 1000)
+        let bytes = sk.marshal_binary()
+        let read = hyperloglog.Sketch.new()
+        read.unmarshal_binary(bytes)?
+        let before = read.marshal_binary()
+        for i in 0..bytes.len() { bytes[i] = 255 }
+        assert read.marshal_binary() == before
+        assert read.estimate() == sk.estimate()
+    }
+}
+
 test "TestHLL_Unmarshal_ReceiverUnchangedOnError" {
     for sparse in [true, false] {
         let sk = sketch(14, sparse)?
         insert_range(mut sk, "a", 0, 20)
         let bytes = sk.marshal_binary()
-        assert (try sk.unmarshal_binary(bytes[0..bytes.len() - 3])).err() == .Some(.TooShort)
+        let cut = bytes[0..bytes.len() - 3]
+        assert (try sk.unmarshal_binary(cut)).is_err()
+        assert error(cut) == .Some(.TooShort)
         assert sk.marshal_binary() == bytes
         sk.insert("b")
         assert sk.estimate() == 21
@@ -329,97 +374,253 @@ test "version 1 packs two registers to a byte and adds a bias to each" {
     assert registers(sk, 4)? == Vec.from_fn(16) { i => i.to_u8() + 3 }
 }
 
-test "TestHLL_Unmarshal_Malformed, TestHLL_Unmarshal_RejectsAllocationAmplification" {
-    let cases: Vec<(str, str, Option<hyperloglog.Error>)> = [
-        ("dense unknown version", "630e000000004000", .Some(.InvalidVersion)),
-        ("sparse unknown version", "630e000100000000", .Some(.InvalidVersion)),
-        ("precision too small", "0200000100000000", .Some(.InvalidPrecision)),
-        ("precision too large", "0213000000000000", .Some(.InvalidPrecision)),
-        ("tmp set count exceeds input", "020e00010000006400000000", .Some(.TooShort)),
-        ("tmp set count overflows", "020e00014000000000000000", .Some(.TooShort)),
-        ("dense register count does not match m", "0204000000000011", .Some(.InvalidData)),
-        ("dense registers truncated", "0204000000000010010203", .Some(.TooShort)),
-        ("v1 dense registers truncated", "010400000000000011", .Some(.TooShort)),
-        ("compressed list size exceeds input", "020e00010000000000000000000000007fffffff", .Some(.TooShort)),
+test "TestHLL_Unmarshal_Malformed, TestHLL_Unmarshal_RejectsAllocationAmplification: errors are as in Go" {
+    let cases: Vec<(str, str, Option<hyperloglog.Error.Kind>, str)> = [
+        (
+            "dense unknown version",
+            "630e000000004000",
+            .Some(.InvalidVersion),
+            "hyperloglog: version 99: unknown serialization version",
+        ),
+        (
+            "sparse unknown version",
+            "630e000100000000",
+            .Some(.InvalidVersion),
+            "hyperloglog: version 99: unknown serialization version",
+        ),
+        (
+            "precision too small",
+            "0200000100000000",
+            .Some(.InvalidPrecision),
+            "hyperloglog: precision 0: p has to be >= 4 and <= 18",
+        ),
+        (
+            "precision too large",
+            "0213000000000000",
+            .Some(.InvalidPrecision),
+            "hyperloglog: precision 19: p has to be >= 4 and <= 18",
+        ),
+        (
+            "tmp set count exceeds input",
+            "020e00010000006400000000",
+            .Some(.TooShort),
+            "hyperloglog: tmp set of 100 keys needs 408 bytes, have 12: too short binary",
+        ),
+        (
+            "tmp set count overflows",
+            "020e00014000000000000000",
+            .Some(.TooShort),
+            "hyperloglog: tmp set of 1073741824 keys needs 4294967304 bytes, have 12: too short binary",
+        ),
+        (
+            "dense register count does not match m",
+            "0204000000000011",
+            .Some(.InvalidData),
+            "hyperloglog: dense register count 17, want m = 16: invalid binary data",
+        ),
+        (
+            "dense registers truncated",
+            "0204000000000010010203",
+            .Some(.TooShort),
+            "hyperloglog: dense registers at offset 8 need 16 bytes, have 3: too short binary",
+        ),
+        (
+            "v1 dense registers truncated",
+            "010400000000000011",
+            .Some(.TooShort),
+            "hyperloglog: v1 dense registers at offset 8 need 8 bytes, have 1: too short binary",
+        ),
+        (
+            "compressed list size exceeds input",
+            "020e00010000000000000000000000007fffffff",
+            .Some(.TooShort),
+            "hyperloglog: compressed list at offset 8: hyperloglog: compressed list stream need 2147483647 bytes, have 0: too short binary",
+        ),
         (
             "compressed list varint does not terminate",
             "020e00010000000000000001000000000000000180",
             .Some(.InvalidData),
+            "hyperloglog: compressed list at offset 8: hyperloglog: compressed list varint at compressed-list offset 0 is malformed: invalid binary data",
         ),
-        ("v1 sparse control", "010e00010000000000000001000000000000000100", .None),
-        ("compressed list count too large", "020e00010000000002000000000000000000000100", .Some(.InvalidData)),
+        (
+            "v1 sparse control",
+            "010e00010000000000000001000000000000000100",
+            .None,
+            "none",
+        ),
+        (
+            "compressed list count too large",
+            "020e00010000000002000000000000000000000100",
+            .Some(.InvalidData),
+            "hyperloglog: compressed list at offset 8: hyperloglog: compressed list count 33554432 >= 33554432: invalid binary data",
+        ),
         (
             "compressed list count past the sparse limit",
             "020e00010000000004000000000000000000000100",
             .Some(.InvalidData),
+            "hyperloglog: compressed list at offset 8: hyperloglog: compressed list count 67108864 >= 33554432: invalid binary data",
         ),
         (
             "compressed list count exceeds decoded entries",
             "020e00010000000000000005000000000000000100",
             .Some(.InvalidData),
+            "hyperloglog: compressed list at offset 8: hyperloglog: compressed list of 5 entries has impossible stream size 1: invalid binary data",
         ),
         (
             "compressed list zero delta after the first entry",
             "020e000100000000000000030000000200000003020000",
             .Some(.InvalidData),
+            "hyperloglog: compressed list at offset 8: hyperloglog: compressed list delta 1 at compressed-list offset 1 does not increase the key past 2: invalid binary data",
         ),
         (
             "compressed list delta wraps uint32",
             "020e000100000000000000020000000300000006d1ffffff0f32",
             .Some(.InvalidData),
+            "hyperloglog: compressed list at offset 8: hyperloglog: compressed list delta 1 at compressed-list offset 5 does not increase the key past 4294967249: invalid binary data",
         ),
         (
             "compressed list varint longer than five bytes",
             "020e00010000000000000001000000020000000782808080808000",
             .Some(.InvalidData),
+            "hyperloglog: compressed list at offset 8: hyperloglog: compressed list of 1 entries has impossible stream size 7: invalid binary data",
         ),
         (
             "compressed list varint does not fit in 32 bits",
             "020e0001000000000000000100000000000000058080808010",
             .Some(.InvalidData),
+            "hyperloglog: compressed list at offset 8: hyperloglog: compressed list varint at compressed-list offset 0 is malformed: invalid binary data",
         ),
         (
             "compressed list varint not minimally encoded",
             "020e0001000000000000000100000000000000028000",
             .Some(.InvalidData),
+            "hyperloglog: compressed list at offset 8: hyperloglog: compressed list varint at compressed-list offset 0 is malformed: invalid binary data",
         ),
-        ("compressed list first delta zero", "020e00010000000000000001000000000000000100", .None),
+        (
+            "compressed list first delta zero",
+            "020e00010000000000000001000000000000000100",
+            .None,
+            "none",
+        ),
         (
             "sparse payload with trailing bytes",
             "020e0001000000000000000100000000000000010000000000",
             .Some(.InvalidData),
+            "hyperloglog: compressed list at offset 8: hyperloglog: compressed list stream need 1 bytes, 4 bytes follow them: invalid binary data",
         ),
         (
             "v2 dense payload with trailing bytes",
             "02040000000000100000000000000000000000000000000000000000",
             .Some(.InvalidData),
+            "hyperloglog: dense registers at offset 8 need 16 bytes, 4 bytes follow them: invalid binary data",
         ),
-        ("v1 dense payload with trailing bytes", "0104000000000000000000000000000000000000", .Some(.InvalidData)),
+        (
+            "v1 dense payload with trailing bytes",
+            "0104000000000000000000000000000000000000",
+            .Some(.InvalidData),
+            "hyperloglog: v1 dense registers at offset 8 need 8 bytes, 4 bytes follow them: invalid binary data",
+        ),
         (
             "compressed list last does not match the deltas",
             "020e00010000000000000001000000050000000102",
             .Some(.InvalidData),
+            "hyperloglog: compressed list at offset 8: hyperloglog: compressed list last 5, decoded 2: invalid binary data",
         ),
-        ("sparse list key out of range", "020e00010000000000000001ffffffff00000005ffffffff0f", .Some(.InvalidData)),
-        ("tmp set key out of range", "020e000100000001ffffffff000000000000000000000000", .Some(.InvalidData)),
-        ("unknown sparse flag", "020e000200000000", .Some(.InvalidData)),
-        ("v2 with a non zero bias", "020e010100000000", .Some(.InvalidData)),
-        ("v1 dense bias out of range", "0104ff00000000000000000000000000", .Some(.InvalidData)),
-        ("dense register out of range", "0204000000000010ff000000000000000000000000000000", .Some(.InvalidData)),
+        (
+            "sparse list key out of range",
+            "020e00010000000000000001ffffffff00000005ffffffff0f",
+            .Some(.InvalidData),
+            "hyperloglog: compressed list at offset 8: hyperloglog: compressed-list offset 0: hyperloglog: sparse key 0xffffffff decodes to rho 74, max 51: invalid binary data",
+        ),
+        (
+            "tmp set key out of range",
+            "020e000100000001ffffffff000000000000000000000000",
+            .Some(.InvalidData),
+            "hyperloglog: tmp set key at offset 8: hyperloglog: sparse key 0xffffffff decodes to rho 74, max 51: invalid binary data",
+        ),
+        (
+            "unknown sparse flag",
+            "020e000200000000",
+            .Some(.InvalidData),
+            "hyperloglog: header byte 3 = 2: invalid binary data",
+        ),
+        (
+            "v2 with a non zero bias",
+            "020e010100000000",
+            .Some(.InvalidData),
+            "hyperloglog: header byte 2 = 1 for version 2: invalid binary data",
+        ),
+        (
+            "v1 dense bias out of range",
+            "0104ff00000000000000000000000000",
+            .Some(.InvalidData),
+            "hyperloglog: v1 register 0 = 255 at offset 8, max 61: invalid binary data",
+        ),
+        (
+            "dense register out of range",
+            "0204000000000010ff000000000000000000000000000000",
+            .Some(.InvalidData),
+            "hyperloglog: register 0 = 255, max 61: invalid binary data",
+        ),
         (
             "tmp set larger than register count",
             "02040001000000110000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
             .Some(.InvalidData),
+            "hyperloglog: tmp set count 17 exceeds register count 16: invalid binary data",
         ),
         (
             "empty compressed list with nonempty stream",
             "020e00010000000000000000000000000000000100",
             .Some(.InvalidData),
+            "hyperloglog: compressed list at offset 8: hyperloglog: empty compressed list has size 1 and last 0: invalid binary data",
         ),
-        ("stream size impossible for count", "020e00010000000000000002000000010000000101", .Some(.InvalidData)),
+        (
+            "stream size impossible for count",
+            "020e00010000000000000002000000010000000101",
+            .Some(.InvalidData),
+            "hyperloglog: compressed list at offset 8: hyperloglog: compressed list of 2 entries has impossible stream size 1: invalid binary data",
+        ),
+        (
+            "no input",
+            "",
+            .Some(.TooShort),
+            "hyperloglog: header needs 8 bytes, have 0: too short binary",
+        ),
+        (
+            "no compressed list",
+            "020e000100000000",
+            .Some(.TooShort),
+            "hyperloglog: compressed list at offset 8: hyperloglog: compressed list header needs 12 bytes, have 0: too short binary",
+        ),
+        (
+            "compressed list count below decoded entries",
+            "020e0001000000000000000100000006000000020204",
+            .Some(.InvalidData),
+            "hyperloglog: compressed list at offset 8: hyperloglog: compressed list count 1, decoded 2 entries: invalid binary data",
+        ),
+        (
+            "v1 second half of a byte out of range",
+            "01042f0000000000000f000000000000",
+            .Some(.InvalidData),
+            "hyperloglog: v1 register 3 = 62 at offset 9, max 61: invalid binary data",
+        ),
+        (
+            "later dense register out of range",
+            "020400000000001000000000003e00000000000000000000",
+            .Some(.InvalidData),
+            "hyperloglog: register 5 = 62, max 61: invalid binary data",
+        ),
     ]
-    for (name, bytes, want) in cases {
-        std.test.assert_eq(name, "${error(hex(bytes)?)}", "$want")
+    for (name, bytes, kind, message) in cases {
+        let sk = hyperloglog.Sketch.new()
+        let text = "none"
+        let found: Option<hyperloglog.Error.Kind> = .None
+        if (try sk.unmarshal_binary(hex(bytes)?)) is .Err(e) {
+            text = "$e"
+            found = .Some(e.kind)
+        }
+        std.test.assert_eq(name, text, message)
+        std.test.assert_eq(name, "$found", "$kind")
     }
 }
 

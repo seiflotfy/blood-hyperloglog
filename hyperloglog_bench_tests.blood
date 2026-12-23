@@ -2,7 +2,7 @@
 // Copyright (c) 2021, Axiom, Inc. MIT license, see LICENSE-go-hyperloglog.
 //
 // Sizes match the Go benchmark each one names. Random items come from a different generator, so those
-// sketches are alike but not identical. Go also has Benchmark_Add_100000000, which needs 800 MB of items.
+// sketches are alike but not identical. `bench_add_100000000` needs 800 MB for its items.
 namespace hyperloglog.hyperloglog_bench
 
 const SEED: u64 = 88_172_645_463_325_252
@@ -251,6 +251,9 @@ pub fn bench_add_1000000(mut b: std.perf.Bencher) -> u64 { add(mut b, 1_000_000)
 
 /// Benchmark_Add_10000000
 pub fn bench_add_10000000(mut b: std.perf.Bencher) -> u64 { add(mut b, 10_000_000) }
+
+/// Benchmark_Add_100000000
+pub fn bench_add_100000000(mut b: std.perf.Bencher) -> u64 { add(mut b, 100_000_000) }
 
 /// BenchmarkHll4
 pub fn bench_hll_4(mut b: std.perf.Bencher) -> u64 { hll(mut b, 4) }
