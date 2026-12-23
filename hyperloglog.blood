@@ -1,0 +1,559 @@
+// Follows https://github.com/axiomhq/hyperloglog at 2543215, function by function.
+// Copyright (c) 2021, Axiom, Inc. MIT license, see LICENSE-go-hyperloglog.
+namespace hyperloglog
+
+/// Counts distinct items approximately, in a fixed amount of memory.
+///
+/// A new sketch is sparse: it keeps a compact list of hashes and counts almost exactly. Once that list would
+/// outgrow `2^precision` bytes, the sketch turns dense and keeps one byte for each of `2^precision` registers.
+///
+/// Functions have the names and results of Go's `hyperloglog`, in snake case. The hash is fixed, so someone who
+/// picks the items can skew the estimate.
+///
+/// `regs` is empty while the sketch is sparse. `tmp_set` and `sparse_list` are empty once it is dense.
+pub struct Sketch {
+    priv p: u8
+    /// Sparse keys not yet in `sparse_list`.
+    priv tmp_set: KeySet
+    priv sparse_list: KeyList
+    priv regs: Vec<u8>
+}
+
+/// Why a function failed.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The input ended early.
+    TooShort
+    /// The input's version is neither 1 nor 2.
+    InvalidVersion
+    /// The precision is not from 4 to 18.
+    InvalidPrecision
+    /// The input is long enough, but no sketch looks like that.
+    InvalidData
+    /// The two sketches have different precisions.
+    PrecisionMismatch
+}
+
+/// Creates a sketch of precision 14, which takes up to about 16 KB and is usually within 2% of the true count.
+pub fn Sketch.new() -> Sketch { Sketch.new14() }
+
+/// Creates a sketch of precision 14.
+pub fn Sketch.new14() -> Sketch { empty(14, true) }
+
+/// Creates a sketch of precision 16, which takes up to about 64 KB.
+pub fn Sketch.new16() -> Sketch { empty(16, true) }
+
+/// Creates a sketch of precision 14 that is dense from the start.
+pub fn Sketch.new_no_sparse() -> Sketch { empty(14, false) }
+
+/// Creates a sketch of precision 16 that is dense from the start.
+pub fn Sketch.new16_no_sparse() -> Sketch { empty(16, false) }
+
+/// Creates a sketch with `2^precision` registers. `precision` must be from 4 to 18.
+pub fn Sketch.new_sketch(precision: u8, sparse: bool) -> Sketch fails { Error } {
+    check_precision(precision)?
+    empty(precision, sparse)
+}
+
+/// Whether the sketch is still sparse. `reset` doesn't change this.
+pub fn Sketch.is_sparse(sk: Sketch) -> bool { sk.regs.is_empty() }
+
+/// Adds everything counted by `other`. Fails and changes nothing if the precisions differ.
+pub fn Sketch.merge(mut sk: Sketch, other: Sketch) fails { Error } {
+    if sk.p != other.p { fail .PrecisionMismatch }
+    if sk.is_sparse() && other.is_sparse() {
+        other.tmp_set.each { key => { let _ = sk.tmp_set.add(key) } }
+        other.sparse_list.each { key => { let _ = sk.tmp_set.add(key) } }
+        maybe_to_normal(mut sk)
+        return
+    }
+    if sk.is_sparse() { to_normal(mut sk) }
+    if other.is_sparse() {
+        other.tmp_set.each { key => insert_key(mut sk.regs, key, sk.p) }
+        other.sparse_list.each { key => insert_key(mut sk.regs, key, sk.p) }
+    } else {
+        for i in 0..std.num.min(sk.regs.len(), other.regs.len()) { sk.regs[i] = std.num.max(sk.regs[i], other.regs[i]) }
+    }
+}
+
+/// Counts `item`. Counting the same item again changes nothing.
+pub fn Sketch.insert(mut sk: Sketch, item: [u8]) { sk.insert_hash(hash(item)) }
+
+/// Counts an item by its 64-bit hash. The hash must spread items evenly over all 64 bits, so don't pass plain
+/// numbers such as IDs.
+pub fn Sketch.insert_hash(mut sk: Sketch, x: u64) {
+    if sk.is_sparse() {
+        if sk.tmp_set.add(encode_hash(x, sk.p)) { maybe_to_normal(mut sk) }
+        return
+    }
+    let p = sk.p.to_u64()
+    let i = x >> (64 - p)
+    let rho = ((x << p) | (1u64 << (p - 1))).leading_zeros().to_u8() + 1
+    sk.regs[i] = std.num.max(sk.regs[i], rho)
+}
+
+/// About how many different items were counted. This may tidy up a sparse sketch, so it needs `mut`.
+pub fn Sketch.estimate(mut sk: Sketch) -> u64 {
+    if sk.is_sparse() {
+        merge_sparse(mut sk)
+        if sk.sparse_list.bytes.len() <= registers(sk.p) {
+            // Linear counting over the 2^25 possible positions.
+            let slots = SPARSE_SLOTS.to_f64()
+            let clear = SPARSE_SLOTS - std.num.min(sk.sparse_list.count, SPARSE_SLOTS - 1)
+            return (slots * (slots / clear.to_f64()).ln()).to_u64()
+        }
+        to_normal(mut sk)
+    }
+    let (sum, zeros) = sum_and_zeros(sk.regs)
+    let m = registers(sk.p).to_f64()
+    (alpha(m) * m * (m - zeros) / (sum + beta(sk.p, zeros)) + 0.5).to_u64()
+}
+
+/// The sketch in Go's binary format. See `append_binary`.
+pub fn Sketch.marshal_binary(sk: Sketch) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    sk.append_binary(mut out)
+    out.into_vec()
+}
+
+/// Adds the sketch to the end of `out` in Go's binary format, version 2.
+///
+/// The format doesn't say where it ends, and `unmarshal_binary` rejects anything after it, so store the length
+/// if you add more. Sketches that counted the same items can still have different bytes.
+pub fn Sketch.append_binary(sk: Sketch, mut out: std.bytes.Bytes) {
+    out.push_byte(2)
+    out.push_byte(sk.p)
+    out.push_byte(0)
+    if sk.is_sparse() {
+        out.push_byte(1)
+        out.push_u32_be(sk.tmp_set.len.to_u32())
+        sk.tmp_set.each { key => out.push_u32_be(key) }
+        out.push_u32_be(sk.sparse_list.count)
+        out.push_u32_be(sk.sparse_list.last)
+        out.push_u32_be(sk.sparse_list.bytes.len().to_u32())
+        out.push_bytes(sk.sparse_list.bytes)
+    } else {
+        out.push_byte(0)
+        out.push_u32_be(sk.regs.len().to_u32())
+        out.push_bytes(sk.regs)
+    }
+}
+
+/// Replaces the sketch with the one in `bytes`, which must hold nothing else. Reads versions 1 and 2 of Go's
+/// format. On failure, leaves the sketch unchanged.
+///
+/// The first four bytes are the version, the precision, a number to add to each version 1 register, and 1 if
+/// the sketch is sparse. A sparse sketch goes on with the number of keys in `tmp_set` and the keys, then the
+/// count, last key and length in bytes of `sparse_list`, and its bytes. A dense one goes on with the number of
+/// registers and the registers. Numbers after the first four bytes are 4 bytes long, highest first. Version 1
+/// ignores the number of registers and packs two registers to a byte.
+pub fn Sketch.unmarshal_binary(mut sk: Sketch, bytes: [u8]) fails { Error } {
+    if bytes.len() < 8 { fail .TooShort }
+    let version = bytes[0]
+    let p = bytes[1]
+    let bias = bytes[2]
+    if version != 1 && version != 2 { fail .InvalidVersion }
+    if bytes[3] > 1 || (version == 2 && bias != 0) { fail .InvalidData }
+    check_precision(p)?
+
+    let size = std.bytes.load_u32_be(bytes, 4).to_u64()
+    let rest = bytes[8..bytes.len()]
+    let m = registers(p)
+    if bytes[3] == 1 {
+        if rest.len() < 4 * size { fail .TooShort }
+        if size > m { fail .InvalidData }
+        let tmp_set = KeySet.with_room(size)
+        for i in 0..size {
+            let key = std.bytes.load_u32_be(rest, 4 * i)
+            check_key(key, p)?
+            let _ = tmp_set.add(key)
+        }
+        let sparse_list = read_list(rest[4 * size..rest.len()], p)?
+        sk = Sketch { p, tmp_set, sparse_list, regs: [] }
+        return
+    }
+
+    if version == 2 && size != m { fail .InvalidData }
+    check_len(rest.len(), if version == 1 { m / 2 } else { m })?
+    let regs: Vec<u8> = []
+    if version == 1 {
+        regs.reserve(m)
+        for pair in rest {
+            for half in [pair >> 4, pair & 15] {
+                // At most 15 + 255, so check it before it goes back into a byte.
+                let rho = half.to_u64() + bias.to_u64()
+                if rho > max_rho(p) { fail .InvalidData }
+                regs.push(rho.to_u8())
+            }
+        }
+    } else {
+        // Checking only the highest lets the loop vectorize.
+        let highest: u8 = 0
+        for rho in rest { highest = std.num.max(highest, rho) }
+        if highest.to_u64() > max_rho(p) { fail .InvalidData }
+        regs.push_bytes(rest)
+    }
+    sk = Sketch { p, tmp_set: KeySet.with_room(0), sparse_list: KeyList {}, regs }
+}
+
+/// Forgets every item but keeps the memory. A dense sketch stays dense.
+pub fn Sketch.reset(mut sk: Sketch) {
+    sk.tmp_set.clear()
+    sk.sparse_list.clear()
+    let regs = sk.regs.view_of_mut()
+    regs.fill(0)
+}
+
+priv fn empty(p: u8, sparse: bool) -> Sketch {
+    Sketch {
+        p
+        tmp_set: KeySet.with_room(0)
+        sparse_list: KeyList {}
+        regs: if sparse { [] } else { Vec.filled<u8>(registers(p), 0) }
+    }
+}
+
+priv fn check_precision(p: u8) fails { Error } { if p < 4 || p > 18 { fail .InvalidPrecision } }
+
+priv fn check_len(have: u64, want: u64) fails { Error } {
+    if have < want { fail .TooShort }
+    if have > want { fail .InvalidData }
+}
+
+/// The number of registers, `m`.
+@inline
+priv fn registers(p: u8) -> u64 { 1u64 << p.to_u64() }
+
+/// The highest value a register can have.
+priv fn max_rho(p: u8) -> u64 { 65 - p.to_u64() }
+
+/// Moves `tmp_set` to `sparse_list` once it is large, and turns the sketch dense once that is too.
+priv fn maybe_to_normal(mut sk: Sketch) {
+    if sk.tmp_set.len * 100 > registers(sk.p) {
+        merge_sparse(mut sk)
+        if sk.sparse_list.bytes.len() > registers(sk.p) { to_normal(mut sk) }
+    }
+}
+
+/// Turns a sparse sketch dense.
+priv fn to_normal(mut sk: Sketch) {
+    let dense = empty(sk.p, false)
+    sk.tmp_set.each { key => insert_key(mut dense.regs, key, sk.p) }
+    sk.sparse_list.each { key => insert_key(mut dense.regs, key, sk.p) }
+    sk = dense
+}
+
+/// Moves the keys in `tmp_set` to `sparse_list`.
+priv fn merge_sparse(mut sk: Sketch) {
+    if sk.tmp_set.len == 0 { return }
+    let keys: Vec<u32> = Vec.with_capacity(sk.tmp_set.len)
+    sk.tmp_set.each { key => keys.push(key) }
+    keys.sort()
+
+    let merged = KeyList {}
+    merged.bytes.reserve(4 * keys.len() + sk.sparse_list.bytes.len())
+    let i: u64 = 0
+    sk.sparse_list.each { key =>
+        while i < keys.len() && keys[i] < key {
+            merged.push(keys[i])
+            i += 1
+        }
+        if i < keys.len() && keys[i] == key { i += 1 }
+        merged.push(key)
+    }
+    for rest in i..keys.len() { merged.push(keys[rest]) }
+    sk.sparse_list = merged
+    sk.tmp_set.clear()
+}
+
+/// The sum of `2^-r` over the registers, and how many are zero.
+priv fn sum_and_zeros(regs: [u8]) -> (f64, f64) {
+    let sum: f64 = 0.0
+    let zeros: u64 = 0
+    for r in regs {
+        if r == 0 { zeros += 1 }
+        sum += POWERS[r.to_u64()]
+    }
+    (sum, zeros.to_f64())
+}
+
+/// `2^-r` for each value of a register.
+const POWERS: [f64; 62] = powers()
+
+priv fn powers() -> [f64; 62] {
+    let out: [f64; 62] = [1.0; 62]
+    for r in 1..62 { out[r] = out[r - 1] / 2.0 }
+    out
+}
+
+priv fn alpha(m: f64) -> f64 {
+    if m == 16.0 { 0.673 } else if m == 32.0 { 0.697 } else if m == 64.0 { 0.709 } else { 0.7213 / (1.0 + 1.079 / m) }
+}
+
+/// The LogLog-Beta correction for `zeros` empty registers: a polynomial in `ln(zeros + 1)`.
+priv fn beta(p: u8, zeros: f64) -> f64 {
+    let c = BETA[p.to_u64() - 4]
+    let z = (zeros + 1.0).ln()
+    c[0] * zeros + z * (c[1] + z * (c[2] + z * (c[3] + z * (c[4] + z * (c[5] + z * (c[6] + z * c[7]))))))
+}
+
+/// The coefficients of `beta` for precisions 4 to 18.
+const BETA: [[f64; 8]; 15] = [
+    [-0.582581413904517, -1.935300357560050, 11.079323758035073, -22.131357446444323, 22.505391846630037, -12.000723834917984, 3.220579408194167, -0.342225302271235],
+    [-0.7518999460733967, -0.9590030077748760, 5.5997371322141607, -8.2097636999765520, 6.5091254894472037, -2.6830293734323729, 0.5612891113138221, -0.0463331622196545],
+    [29.8257900969619634, -31.3287083337725925, -10.5942523036582283, -11.5720125689099618, 3.8188754373907492, -2.4160130328530811, 0.4542208940970826, -0.0575155452020420],
+    [2.8102921290820060, -3.9780498518175995, 1.3162680041351582, -3.9252486335805901, 2.0080835753946471, -0.7527151937556955, 0.1265569894242751, -0.0109946438726240],
+    [1.00633544887550519, -2.00580666405112407, 1.64369749366514117, -2.70560809940566172, 1.39209980244222598, -0.46470374272183190, 0.07384282377269775, -0.00578554885254223],
+    [-0.09415657458167959, -0.78130975924550528, 1.71514946750712460, -1.73711250406516338, 0.86441508489048924, -0.23819027465047218, 0.03343448400269076, -0.00207858528178157],
+    [-0.25935400670790054, -0.52598301999805808, 1.48933034925876839, -1.29642714084993571, 0.62284756217221615, -0.15672326770251041, 0.02054415903878563, -0.00112488483925502],
+    [-0.432325553856025, -0.108450736399632, 0.609156550741120, -0.0165687801845180, -0.0795829341087617, 0.0471830602102918, -0.00781372902346934, 0.000584268708489995],
+    [-0.384979202588598, 0.183162233114364, 0.130396688841854, 0.0704838927629266, -0.0089589397146453, 0.0113010036741605, -0.00194285569591290, 0.000225435774024964],
+    [-0.41655270946462997, -0.22146677040685156, 0.38862131236999947, 0.45340979746062371, -0.36264738324476375, 0.12304650053558529, -0.01701540384555510, 0.00102750367080838],
+    [-0.371009760230692, 0.00978811941207509, 0.185796293324165, 0.203015527328432, -0.116710521803686, 0.0431106699492820, -0.00599583540511831, 0.000449704299509437],
+    [-0.38215145543875273, -0.89069400536090837, 0.37602335774678869, 0.99335977440682377, -0.65577441638318956, 0.18332342129703610, -0.02241529633062872, 0.00121399789330194],
+    [-0.37331876643753059, -1.41704077448122989, 0.40729184796612533, 1.56152033906584164, -0.99242233534286128, 0.26064681399483092, -0.03053811369682807, 0.00155770210179105],
+    [-0.36775502299404605, 0.53831422351377967, 0.76970289278767923, 0.55002583586450560, -0.74575588261146941, 0.25711835785821952, -0.03437902606864149, 0.00185949146371616],
+    [-0.36479623325960542, 0.99730412328635032, 1.55354386230081221, 1.25932677198028919, -1.53325948209110163, 0.47801042200056593, -0.05951025172951174, 0.00291076804642205],
+]
+
+/// Sparse keys keep the top 25 bits of a hash, so there are this many positions.
+const SPARSE_SLOTS: u32 = 1u32 << 25
+
+/// Packs a hash into 32 bits: its top 25 bits, shifted left by one. If bits `p` to 24 are all zero, a dense
+/// register would need to look past them, so the key also holds the number of zeros after bit 24, and a 1 as
+/// the lowest bit.
+@inline
+priv fn encode_hash(x: u64, p: u8) -> u32 {
+    let top = (x >> 39).to_u32()
+    if top & ((1u32 << (25 - p.to_u32())) - 1) != 0 { return top << 1 }
+    let zeros = ((x << 25) | ((1u64 << 25) - 1)).leading_zeros().to_u32() + 1
+    (top << 7) | (zeros << 1) | 1
+}
+
+/// The register and value that a sparse key stands for.
+@inline
+priv fn decode_hash(key: u32, p: u8) -> (u64, u8) {
+    let p32 = p.to_u32()
+    if key & 1 == 1 {
+        ((key >> (32 - p32)).to_u64(), (((key >> 1) & 63) + 25 - p32).to_u8())
+    } else {
+        (((key >> (26 - p32)) & ((1u32 << p32) - 1)).to_u64(), ((key << (6 + p32)).leading_zeros() + 1).to_u8())
+    }
+}
+
+/// Fails if `key` stands for a value no register can have.
+priv fn check_key(key: u32, p: u8) fails { Error } {
+    let (_, rho) = decode_hash(key, p)
+    if rho.to_u64() > max_rho(p) { fail .InvalidData }
+}
+
+@inline
+priv fn insert_key(mut regs: Vec<u8>, key: u32, p: u8) {
+    let (i, rho) = decode_hash(key, p)
+    regs[i] = std.num.max(regs[i], rho)
+}
+
+/// A hash set of sparse keys. `marshal_binary` writes the keys in slot order, so this lays them out as Go's
+/// `github.com/kamstrup/intmap` does, to write the same bytes.
+priv struct KeySet {
+    /// A power of two long. Zero marks a free slot.
+    slots: Vec<u32>
+    len: u64
+    /// Whether the key 0 is in the set. It counts towards `len`.
+    has_zero: bool
+}
+
+priv fn KeySet.with_room(keys: u64) -> KeySet {
+    let need = (keys.to_f64() / 0.7).ceil().to_u64()
+    let size: u64 = 2
+    while size < need { size *= 2 }
+    KeySet { slots: Vec.filled<u32>(size, 0), len: 0, has_zero: false }
+}
+
+/// Adds `key`. Returns whether it is new.
+@inline
+@overflow(wrap)
+priv fn KeySet.add(mut s: KeySet, key: u32) -> bool {
+    if key == 0 {
+        if s.has_zero { return false }
+        s.has_zero = true
+        s.len += 1
+        return true
+    }
+    let mask = s.slots.len() - 1
+    let h = key.to_u64() * 0x9e37_79b9
+    let at = (h ^ (h >> 16)) & mask
+    while s.slots[at] != 0 {
+        if s.slots[at] == key { return false }
+        at = (at + 1) & mask
+    }
+    s.slots[at] = key
+    s.len += 1
+    if s.len >= s.slots.len() * 7 / 10 { grow(mut s) }
+    true
+}
+
+/// Doubles the number of slots.
+@inline(never)
+priv fn grow(mut s: KeySet) {
+    let old = std.mem.replace(mut s.slots, Vec.filled<u32>(2 * s.slots.len(), 0))
+    s.len = if s.has_zero { 1 } else { 0 }
+    for key in old { if key != 0 { let _ = s.add(key) } }
+}
+
+/// Calls `f` with each key, in slot order.
+priv fn KeySet.each(s: KeySet, f: u32 -> ()) {
+    if s.has_zero { f(0) }
+    for key in s.slots { if key != 0 { f(key) } }
+}
+
+/// Removes every key but keeps the slots.
+priv fn KeySet.clear(mut s: KeySet) {
+    let slots = s.slots.view_of_mut()
+    slots.fill(0)
+    s.len = 0
+    s.has_zero = false
+}
+
+/// Sparse keys in ascending order, each stored as its distance from the one before.
+priv struct KeyList {
+    count: u32 = 0
+    last: u32 = 0
+    /// The distances, 7 bits to a byte, lowest first. Every byte but the last of a number has its top bit set.
+    bytes: Vec<u8> = []
+}
+
+/// Adds `key`, which must be higher than the last one.
+@inline
+priv fn KeyList.push(mut list: KeyList, key: u32) {
+    let left = key - list.last
+    while left >= 128 {
+        list.bytes.push((left & 127).to_u8() | 128)
+        left >>= 7
+    }
+    list.bytes.push(left.to_u8())
+    list.count += 1
+    list.last = key
+}
+
+/// Calls `f` with each key, in ascending order.
+@inline
+priv fn KeyList.each(list: KeyList, f: u32 -> ()) {
+    let at: u64 = 0
+    let key: u32 = 0
+    while at < list.bytes.len() {
+        key += read_varint(list.bytes, mut at) ?? 0
+        f(key)
+    }
+}
+
+/// Removes every key but keeps the memory.
+priv fn KeyList.clear(mut list: KeyList) {
+    list.count = 0
+    list.last = 0
+    list.bytes.clear()
+}
+
+/// Reads the number at `at` and moves `at` past it. Returns `.None` if the number is cut short, doesn't fit in
+/// 32 bits, or takes more bytes than it needs.
+@inline
+priv fn read_varint(bytes: [u8], mut at: u64) -> Option<u32> {
+    let x: u64 = 0
+    for i in 0..5 {
+        if at >= bytes.len() { return .None }
+        let byte = bytes[at].to_u64()
+        at += 1
+        x |= (byte & 127) << (7 * i)
+        if byte < 128 {
+            if (i > 0 && byte == 0) || x > std.u32.MAX.to_u64() { return .None }
+            return .Some(x.to_u32())
+        }
+    }
+    .None
+}
+
+/// Reads a `KeyList` that fills `bytes`, and checks that it agrees with its own count and last key.
+priv fn read_list(bytes: [u8], p: u8) -> KeyList fails { Error } {
+    if bytes.len() < 12 { fail .TooShort }
+    let count = std.bytes.load_u32_be(bytes, 0)
+    let last = std.bytes.load_u32_be(bytes, 4)
+    let stream = bytes[12..bytes.len()]
+    check_len(stream.len(), std.bytes.load_u32_be(bytes, 8).to_u64())?
+    if count >= SPARSE_SLOTS { fail .InvalidData }
+
+    let at: u64 = 0
+    let entries: u32 = 0
+    let key: u64 = 0
+    while at < stream.len() {
+        let .Some(step) = read_varint(stream, mut at) else { fail .InvalidData }
+        key += step.to_u64()
+        if (entries > 0 && step == 0) || key > std.u32.MAX.to_u64() { fail .InvalidData }
+        check_key(key.to_u32(), p)?
+        entries += 1
+    }
+    if entries != count || key != last.to_u64() { fail .InvalidData }
+    let list = KeyList { count, last }
+    list.bytes.push_bytes(stream)
+    list
+}
+
+/// MetroHash64 with Go's seed, 1337.
+@overflow(wrap)
+priv fn hash(item: [u8]) -> u64 {
+    let len = item.len()
+    let at: u64 = 0
+    let h = (1337u64 + K2) * K0
+    if len >= 32 {
+        let a = h
+        let b = h
+        let c = h
+        let d = h
+        while len - at >= 32 {
+            a = (a + std.bytes.load_u64_le(item, at) * K0).rotate_right(29) + c
+            b = (b + std.bytes.load_u64_le(item, at + 8) * K1).rotate_right(29) + d
+            c = (c + std.bytes.load_u64_le(item, at + 16) * K2).rotate_right(29) + a
+            d = (d + std.bytes.load_u64_le(item, at + 24) * K3).rotate_right(29) + b
+            at += 32
+        }
+        c ^= ((a + d) * K0 + b).rotate_right(37) * K1
+        d ^= ((b + c) * K1 + a).rotate_right(37) * K0
+        a ^= ((a + c) * K0 + d).rotate_right(37) * K1
+        b ^= ((b + d) * K1 + c).rotate_right(37) * K0
+        h += a ^ b
+    }
+    if len - at >= 16 {
+        let a = (h + std.bytes.load_u64_le(item, at) * K2).rotate_right(29) * K3
+        let b = (h + std.bytes.load_u64_le(item, at + 8) * K2).rotate_right(29) * K3
+        a ^= (a * K0).rotate_right(21) + b
+        b ^= (b * K3).rotate_right(21) + a
+        h += b
+        at += 16
+    }
+    if len - at >= 8 {
+        h += std.bytes.load_u64_le(item, at) * K3
+        h ^= h.rotate_right(55) * K1
+        at += 8
+    }
+    if len - at >= 4 {
+        h += std.bytes.load_u32_le(item, at).to_u64() * K3
+        h ^= h.rotate_right(26) * K1
+        at += 4
+    }
+    if len - at >= 2 {
+        h += std.bytes.load_u16_le(item, at).to_u64() * K3
+        h ^= h.rotate_right(48) * K1
+        at += 2
+    }
+    if at < len {
+        h += item[at].to_u64() * K3
+        h ^= h.rotate_right(37) * K1
+    }
+    h ^= h.rotate_right(28)
+    h *= K0
+    h ^ h.rotate_right(29)
+}
+
+const K0: u64 = 0xd6d0_18f5
+const K1: u64 = 0xa2aa_033b
+const K2: u64 = 0x6299_2fc1
+const K3: u64 = 0x30bc_5b29

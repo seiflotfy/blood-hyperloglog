@@ -1,0 +1,532 @@
+// Mostly ported from https://github.com/axiomhq/hyperloglog at 2543215.
+// Copyright (c) 2021, Axiom, Inc. MIT license, see LICENSE-go-hyperloglog.
+//
+// Tests that come from Go name the Go tests they cover. Values said to be "as in Go" are the Go library's
+// own output.
+namespace hyperloglog.hyperloglog_tests
+
+/// The next number from a xorshift generator.
+priv fn draw(mut state: u64) -> u64 {
+    state ^= state << 13
+    state ^= state >> 7
+    state ^= state << 17
+    state
+}
+
+priv fn sketch(p: u8, sparse: bool) -> hyperloglog.Sketch fails { hyperloglog.Error } {
+    hyperloglog.Sketch.new_sketch(p, sparse)?
+}
+
+/// The error from reading `bytes`, if any.
+priv fn error(bytes: [u8]) -> Option<hyperloglog.Error> {
+    let sk = hyperloglog.Sketch.new()
+    (try sk.unmarshal_binary(bytes)).err()
+}
+
+/// A copy of `sk`, by writing and reading it.
+priv fn round_trip(sk: hyperloglog.Sketch) -> hyperloglog.Sketch fails { hyperloglog.Error } {
+    let read = hyperloglog.Sketch.new()
+    read.unmarshal_binary(sk.marshal_binary())?
+    read
+}
+
+/// The bytes that come from reading `bytes` and writing them again.
+priv fn round_trip_bytes(bytes: [u8]) -> Vec<u8> fails { hyperloglog.Error } {
+    let sk = hyperloglog.Sketch.new()
+    sk.unmarshal_binary(bytes)?
+    sk.marshal_binary()
+}
+
+/// The estimate after writing and reading `sk`.
+priv fn saved_estimate(sk: hyperloglog.Sketch) -> u64 fails { hyperloglog.Error } {
+    let read = round_trip(sk)?
+    read.estimate()
+}
+
+/// The registers that a sketch has, or would have if it turned dense.
+priv fn registers(sk: hyperloglog.Sketch, p: u8) -> Vec<u8> fails { hyperloglog.Error } {
+    let dense = sketch(p, false)?
+    dense.merge(sk)?
+    let bytes = dense.marshal_binary()
+    bytes.slice(8, bytes.len())
+}
+
+/// Counts `prefix0`, `prefix1` and so on.
+priv fn insert_range(mut sk: hyperloglog.Sketch, prefix: str, from: u64, to: u64) {
+    for i in from..to { sk.insert("$prefix$i") }
+}
+
+/// The same, with every other item twice.
+priv fn insert_repeats(mut sk: hyperloglog.Sketch, prefix: str, count: u64) {
+    for i in 0..count {
+        sk.insert("$prefix-$i")
+        if i % 2 == 0 { sk.insert("$prefix-$i") }
+    }
+}
+
+/// Counts items until the sketch turns dense, and returns how many that took.
+priv fn promote(mut sk: hyperloglog.Sketch) -> u64 {
+    let i: u64 = 0
+    while sk.is_sparse() {
+        sk.insert("promote_$i")
+        i += 1
+    }
+    i
+}
+
+/// Whether `got` is within `percent` of `want`.
+priv fn near(got: u64, want: u64, percent: u64) -> bool {
+    (std.num.max(got, want) - std.num.min(got, want)) * 100 <= want * percent
+}
+
+priv fn hex(text: str) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = []
+    let _ = out.push_hex_decoded(text)?
+    out
+}
+
+test "items of every length up to 100 give the same bytes as in Go" {
+    let item = Vec.from_fn(100) { i => i.to_u8() }
+    let sparse = hyperloglog.Sketch.new()
+    let dense = hyperloglog.Sketch.new_no_sparse()
+    for len in 0..=100 {
+        sparse.insert(item[0..len])
+        dense.insert(item[0..len])
+    }
+    assert std.hash.crc32c(sparse.marshal_binary()) == 0x0746_a953
+    // Estimating moves the keys to the compressed list.
+    assert sparse.estimate() == 101
+    assert std.hash.crc32c(sparse.marshal_binary()) == 0x7599_c9c2
+    assert std.hash.crc32c(dense.marshal_binary()) == 0x94e1_7f5a
+}
+
+test "a growing sketch gives the same bytes and turns dense when Go's does" {
+    let sk = hyperloglog.Sketch.new()
+    insert_range(mut sk, "flow-", 0, 1000)
+    assert std.hash.crc32c(sk.marshal_binary()) == 0x1a8c_eda8 && sk.estimate() == 1000
+    insert_range(mut sk, "flow-", 1000, 10_000)
+    assert std.hash.crc32c(sk.marshal_binary()) == 0xe4db_6e90 && sk.estimate() == 10_033
+    let promoted = hyperloglog.Sketch.new()
+    assert promote(mut promoted) == 7708
+}
+
+test "TestSumAndZerosMatchesMathPow, TestEstimateExactAcrossOperations: estimates are as in Go" {
+    let want: [(u8, u64, u64, u64); 15] = [
+        (4, 42, 65, 76), (5, 36, 66, 76), (6, 36, 68, 117), (7, 33, 66, 198), (8, 31, 67, 316),
+        (9, 30, 64, 554), (10, 30, 64, 1077), (11, 31, 64, 2161), (12, 32, 64, 4147), (13, 32, 64, 8189),
+        (14, 32, 64, 16_530), (15, 32, 64, 32_952), (16, 32, 64, 65_465), (17, 32, 64, 131_154),
+        (18, 32, 64, 262_332),
+    ]
+    for (p, first, merged, filled) in want {
+        let sk = sketch(p, false)?
+        insert_repeats(mut sk, "first", 32)
+        assert sk.estimate() == first
+        let other = sketch(p, false)?
+        insert_repeats(mut other, "second", 32)
+        sk.merge(other)?
+        assert sk.estimate() == merged && saved_estimate(sk)? == merged
+        insert_repeats(mut sk, "many", 1u64 << p.to_u64())
+        assert sk.estimate() == filled
+        sk.reset()
+        assert sk.estimate() == 0
+        insert_repeats(mut sk, "first", 32)
+        assert sk.estimate() == first
+    }
+}
+
+test "TestHLL_CardinalityHashed, TestHLL_Merge_Complex, TestHLL_Marshal_Unmarshal_Count: estimates stay within 2%" {
+    let all = hyperloglog.Sketch.new()
+    let even = hyperloglog.Sketch.new()
+    let checked: u64 = 10
+    for i in 1..=500_000 {
+        all.insert("flow-$i")
+        if i % 2 == 0 { even.insert("flow-$i") }
+        if i == checked {
+            assert near(all.estimate(), i, 2)
+            checked *= 5
+        }
+    }
+    assert near(all.estimate(), 500_000, 2) && near(even.estimate(), 250_000, 2)
+    even.merge(all)?
+    assert even.estimate() == all.estimate()
+    let read = round_trip(even)?
+    assert read.estimate() == all.estimate()
+    insert_range(mut read, "stream-", 0, 100_000)
+    read.merge(hyperloglog.Sketch.new())?
+    assert near(read.estimate(), 600_000, 2)
+}
+
+test "TestHLL_Add_NoSparse, TestHLL_toNormal: registers hold the longest run of zeros" {
+    for sparse in [false, true] {
+        let sk = sketch(16, sparse)?
+        for x in [0x0001_0fff_ffff_ffffu64, 0x0002_ffff_ffff_ffff, 0x0003_0000_0000_0000, 0x0003_0000_0000_0001] {
+            sk.insert_hash(x)
+        }
+        sk.insert_hash(0xff03_7000_0000_0000)
+        assert registers(sk, 16)?[0xff03] == 2
+        sk.insert_hash(0xff03_0800_0000_0000)
+        let regs = registers(sk, 16)?
+        assert regs[1] == 5 && regs[2] == 1 && regs[3] == 49 && regs[0xff03] == 5
+    }
+}
+
+test "TestHLL_Precision_NoSparse" {
+    let sk = sketch(4, false)?
+    for x in [0x1fff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_ffff, 0x00ff_ffff_ffff_ffff] { sk.insert_hash(x) }
+    let regs = registers(sk, 4)?
+    assert regs[1] == 1 && regs[15] == 1 && regs[0] == 5
+}
+
+test "TestHLL_EncodeDecode" {
+    for (x, i, rho) in [
+        (0xffff_ff80_0000_0000u64, 0xffu64, 1u8),
+        (0xff00_0000_0000_0000, 0xff, 57),
+        (0xff30_0000_0000_0000, 0xff, 3),
+        (0xaa10_0000_0000_0000, 0xaa, 4),
+        (0xaa0f_0000_0000_0000, 0xaa, 5),
+    ] {
+        let sk = sketch(8, true)?
+        sk.insert_hash(x)
+        assert registers(sk, 8)?[i] == rho
+    }
+}
+
+test "TestSparseEncodeDecode: sparse and dense sketches agree on every hash" {
+    let state: u64 = 88_172_645_463_325_252
+    for p in 4u8..19 {
+        let sparse = sketch(p, true)?
+        let dense = sketch(p, false)?
+        for i in 0..2000 {
+            // The shift gives long runs of zeros, which random hashes rarely have.
+            let x = draw(mut state) >> (i % 64)
+            sparse.insert_hash(x)
+            dense.insert_hash(x)
+        }
+        assert registers(sparse, p)? == registers(dense, p)?
+    }
+}
+
+test "TestHLL_Cardinality, TestHLL_Add_Hash" {
+    let sk = sketch(16, true)?
+    assert sk.estimate() == 0
+    for i in [1u64, 2, 3, 4, 5, 5] { sk.insert_hash((i << 48) | 0x0fff_ffff_ffff) }
+    assert sk.estimate() == 5 && sk.estimate() == 5
+    sk.merge(sketch(16, false)?)?
+    assert !sk.is_sparse()
+    for i in [0x1001u64, 0x2002, 0x3003, 0x4004, 0x5005, 0x6005] { sk.insert_hash((i << 48) | 0x0f00_ffff_ffff) }
+    assert sk.estimate() == 11
+    sk.insert_hash(0x0006_0fff_ffff_ffff)
+    assert sk.estimate() == 12
+}
+
+test "TestHLL_Merge_Error, TestHLL_Error" {
+    let sk = sketch(16, true)?
+    sk.insert("a")
+    assert (try sk.merge(sketch(10, true)?)).err() == .Some(.PrecisionMismatch)
+    assert sk.estimate() == 1
+    for (p, valid) in [(0u8, false), (3, false), (4, true), (18, true), (19, false), (255, false)] {
+        let made = try hyperloglog.Sketch.new_sketch(p, true)
+        assert made.is_ok() == valid
+    }
+}
+
+test "TestHLL_Merge_Sparse" {
+    let sk = sketch(16, true)?
+    insert_range(mut sk, "a", 0, 5)
+    let other = sketch(16, true)?
+    other.merge(sk)?
+    assert other.estimate() == 5 && other.is_sparse() && sk.is_sparse()
+    other.merge(sk)?
+    assert other.estimate() == 5
+    insert_range(mut sk, "a", 5, 10)
+    assert sk.estimate() == 10
+    other.merge(sk)?
+    assert other.estimate() == 10
+}
+
+test "TestHLL_Merge_Order: every mix of sparse and dense merges the same both ways" {
+    for first in [100u64, 1000, 10_000, 50_000] {
+        for second in [100u64, 1000, 10_000, 50_000] {
+            let a = hyperloglog.Sketch.new()
+            let b = hyperloglog.Sketch.new()
+            insert_range(mut a, "a", 0, first)
+            insert_range(mut b, "b", 0, second)
+            let together = a.clone()
+            insert_range(mut together, "b", 0, second)
+            a.merge(b)?
+            insert_range(mut b, "a", 0, first)
+            assert a.estimate() == b.estimate() && a.estimate() == together.estimate()
+        }
+    }
+}
+
+test "TestHLL_Add_Out_Of_Order" {
+    for size in [100u64, 1000, 10_000, 50_000] {
+        let up = hyperloglog.Sketch.new()
+        let down = hyperloglog.Sketch.new()
+        for i in 0..size {
+            up.insert("a$i")
+            down.insert("a${size - 1 - i}")
+        }
+        assert up.estimate() == down.estimate()
+    }
+}
+
+test "TestHLL_Marshal_Unmarshal_Sparse, TestHLL_Marshal_Unmarshal_Dense, TestHLL_AppendBinary" {
+    // A sketch with keys both in the set and in the list.
+    let sparse = sketch(14, true)?
+    insert_range(mut sparse, "a", 0, 100)
+    let _ = sparse.estimate()
+    insert_range(mut sparse, "a", 50, 150)
+    let dense = sketch(4, false)?
+    insert_range(mut dense, "a", 0, 100)
+    for sk in [sparse, dense] {
+        let bytes = sk.marshal_binary()
+        assert bytes[0] == 2
+        assert round_trip(sk)?.marshal_binary() == bytes
+        let out = std.bytes.Bytes.new()
+        out.push_str("before")
+        sk.append_binary(mut out)
+        assert out.view_of()[0..6] == std.bytes.of_str("before") && out.view_of()[6..out.len()] == bytes
+    }
+}
+
+test "TestHLL_Unmarshal_ReplacesReceiver, TestUnmarshalBinary_DenseIntoFreshSparseSketch" {
+    let dense = hyperloglog.Sketch.new16_no_sparse()
+    dense.insert("foo")
+    dense.insert("bar")
+    let sk = hyperloglog.Sketch.new()
+    sk.insert("old")
+    sk.unmarshal_binary(dense.marshal_binary())?
+    assert !sk.is_sparse() && sk.estimate() == 2 && sk.marshal_binary() == dense.marshal_binary()
+    let sparse = sketch(4, true)?
+    sk.unmarshal_binary(sparse.marshal_binary())?
+    assert sk.is_sparse() && sk.estimate() == 0
+}
+
+test "TestHLL_Unmarshal_ReceiverUnchangedOnError" {
+    for sparse in [true, false] {
+        let sk = sketch(14, sparse)?
+        insert_range(mut sk, "a", 0, 20)
+        let bytes = sk.marshal_binary()
+        assert (try sk.unmarshal_binary(bytes[0..bytes.len() - 3])).err() == .Some(.TooShort)
+        assert sk.marshal_binary() == bytes
+        sk.insert("b")
+        assert sk.estimate() == 21
+    }
+}
+
+test "TestHLL_Unmarshal_ErrorTooShort" {
+    let bytes = hex("010e00010000000000000001000000000000000100")?
+    assert error(bytes) is .None
+    for len in 0..bytes.len() { assert error(bytes[0..len]) == .Some(.TooShort) }
+}
+
+test "version 1 packs two registers to a byte and adds a bias to each" {
+    let bytes = hex("01040300000000000123456789abcdef")?
+    let sk = hyperloglog.Sketch.new()
+    sk.unmarshal_binary(bytes)?
+    assert registers(sk, 4)? == Vec.from_fn(16) { i => i.to_u8() + 3 }
+}
+
+test "TestHLL_Unmarshal_Malformed, TestHLL_Unmarshal_RejectsAllocationAmplification" {
+    let cases: Vec<(str, str, Option<hyperloglog.Error>)> = [
+        ("dense unknown version", "630e000000004000", .Some(.InvalidVersion)),
+        ("sparse unknown version", "630e000100000000", .Some(.InvalidVersion)),
+        ("precision too small", "0200000100000000", .Some(.InvalidPrecision)),
+        ("precision too large", "0213000000000000", .Some(.InvalidPrecision)),
+        ("tmp set count exceeds input", "020e00010000006400000000", .Some(.TooShort)),
+        ("tmp set count overflows", "020e00014000000000000000", .Some(.TooShort)),
+        ("dense register count does not match m", "0204000000000011", .Some(.InvalidData)),
+        ("dense registers truncated", "0204000000000010010203", .Some(.TooShort)),
+        ("v1 dense registers truncated", "010400000000000011", .Some(.TooShort)),
+        ("compressed list size exceeds input", "020e00010000000000000000000000007fffffff", .Some(.TooShort)),
+        (
+            "compressed list varint does not terminate",
+            "020e00010000000000000001000000000000000180",
+            .Some(.InvalidData),
+        ),
+        ("v1 sparse control", "010e00010000000000000001000000000000000100", .None),
+        ("compressed list count too large", "020e00010000000002000000000000000000000100", .Some(.InvalidData)),
+        (
+            "compressed list count past the sparse limit",
+            "020e00010000000004000000000000000000000100",
+            .Some(.InvalidData),
+        ),
+        (
+            "compressed list count exceeds decoded entries",
+            "020e00010000000000000005000000000000000100",
+            .Some(.InvalidData),
+        ),
+        (
+            "compressed list zero delta after the first entry",
+            "020e000100000000000000030000000200000003020000",
+            .Some(.InvalidData),
+        ),
+        (
+            "compressed list delta wraps uint32",
+            "020e000100000000000000020000000300000006d1ffffff0f32",
+            .Some(.InvalidData),
+        ),
+        (
+            "compressed list varint longer than five bytes",
+            "020e00010000000000000001000000020000000782808080808000",
+            .Some(.InvalidData),
+        ),
+        (
+            "compressed list varint does not fit in 32 bits",
+            "020e0001000000000000000100000000000000058080808010",
+            .Some(.InvalidData),
+        ),
+        (
+            "compressed list varint not minimally encoded",
+            "020e0001000000000000000100000000000000028000",
+            .Some(.InvalidData),
+        ),
+        ("compressed list first delta zero", "020e00010000000000000001000000000000000100", .None),
+        (
+            "sparse payload with trailing bytes",
+            "020e0001000000000000000100000000000000010000000000",
+            .Some(.InvalidData),
+        ),
+        (
+            "v2 dense payload with trailing bytes",
+            "02040000000000100000000000000000000000000000000000000000",
+            .Some(.InvalidData),
+        ),
+        ("v1 dense payload with trailing bytes", "0104000000000000000000000000000000000000", .Some(.InvalidData)),
+        (
+            "compressed list last does not match the deltas",
+            "020e00010000000000000001000000050000000102",
+            .Some(.InvalidData),
+        ),
+        ("sparse list key out of range", "020e00010000000000000001ffffffff00000005ffffffff0f", .Some(.InvalidData)),
+        ("tmp set key out of range", "020e000100000001ffffffff000000000000000000000000", .Some(.InvalidData)),
+        ("unknown sparse flag", "020e000200000000", .Some(.InvalidData)),
+        ("v2 with a non zero bias", "020e010100000000", .Some(.InvalidData)),
+        ("v1 dense bias out of range", "0104ff00000000000000000000000000", .Some(.InvalidData)),
+        ("dense register out of range", "0204000000000010ff000000000000000000000000000000", .Some(.InvalidData)),
+        (
+            "tmp set larger than register count",
+            "02040001000000110000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            .Some(.InvalidData),
+        ),
+        (
+            "empty compressed list with nonempty stream",
+            "020e00010000000000000000000000000000000100",
+            .Some(.InvalidData),
+        ),
+        ("stream size impossible for count", "020e00010000000000000002000000010000000101", .Some(.InvalidData)),
+    ]
+    for (name, bytes, want) in cases {
+        std.test.assert_eq(name, "${error(hex(bytes)?)}", "$want")
+    }
+}
+
+test "FuzzUnmarshalBinary: damaged bytes are rejected or give a working sketch" (seed: u64, mut random: std.Tape) {
+    let p: u8 = if random.bool() { 4 } else { 14 }
+    let sk = sketch(p, random.bool())?
+    let state = random.pick(std.u64.MAX) + 1
+    for _ in 0..random.pick(30) { sk.insert_hash(draw(mut state)) }
+    if random.bool() { let _ = sk.estimate() }
+    let bytes = sk.marshal_binary()
+    for _ in 0..random.pick(4) { bytes[random.pick(std.num.min(bytes.len(), 60))] = random.pick(256).to_u8() }
+    if random.bool() { bytes.truncate(random.pick(bytes.len() + 1)) }
+
+    let read = hyperloglog.Sketch.new()
+    let result = try read.unmarshal_binary(bytes)
+    if result.is_err() {
+        assert read.is_sparse() && read.estimate() == 0
+        read.insert("a")
+        assert read.estimate() == 1
+        return
+    }
+    let before = read.estimate()
+    let copy = read.clone()
+    read.merge(copy)?
+    assert read.estimate() == before && saved_estimate(read)? == before
+}
+
+test "a sketch turns dense only once its list outgrows the registers" {
+    // Neighboring keys take one byte each in the list. Precision 4 checks after every insert, while
+    // precision 7 leaves a single new key for `estimate` to move.
+    for (p, limit) in [(4u8, 16u64), (7, 128)] {
+        let sk = sketch(p, true)?
+        for n in 1..=limit + 1 {
+            sk.insert_hash(n << 39)
+            let _ = sk.estimate()
+            assert sk.is_sparse() == (n <= limit)
+        }
+    }
+}
+
+test "reading keeps the key 0 and allows registers up to the highest value" {
+    let zero_key = hex("020e00010000000100000000000000000000000000000000")?
+    assert round_trip_bytes(zero_key)? == zero_key
+    let highest = hex("02040000000000103d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d")?
+    assert round_trip_bytes(highest)? == highest
+    highest[23] = 0x3e
+    assert error(highest) == .Some(.InvalidData)
+}
+
+test "TestHLL_MergeSparse_NoZeroDeltas" {
+    let sk = hyperloglog.Sketch.new()
+    insert_range(mut sk, "a", 0, 100)
+    assert sk.estimate() == 100
+    // Half of these are in the list already. Reading rejects a key stored twice.
+    insert_range(mut sk, "a", 50, 150)
+    assert sk.estimate() == 150 && saved_estimate(sk)? == 150
+}
+
+test "TestHLL_Clone" {
+    for sparse in [true, false] {
+        let sk = sketch(16, sparse)?
+        insert_range(mut sk, "a", 0, 6)
+        let copy = sk.clone()
+        assert copy.marshal_binary() == sk.marshal_binary()
+        copy.insert("b")
+        assert sk.estimate() == 6 && copy.estimate() == 7
+    }
+}
+
+test "TestReset, TestResetPreservesPromotedRepresentation, TestIsSparse, TestHLL_ZeroValue" {
+    let promoted = hyperloglog.Sketch.new16()
+    let _ = promote(mut promoted)
+    let sketches = [hyperloglog.Sketch.new16(), hyperloglog.Sketch.new16_no_sparse(), promoted]
+    for sk in mut sketches {
+        let sparse = sk.is_sparse()
+        sk.reset()
+        assert sk.is_sparse() == sparse && sk.estimate() == 0
+        insert_range(mut sk, "unique_", 0, 100)
+        let want = sk.estimate()
+        assert want == 100
+        sk.reset()
+        assert sk.is_sparse() == sparse && sk.estimate() == 0
+        insert_range(mut sk, "unique_", 0, 100)
+        assert sk.estimate() == want
+    }
+}
+
+test "Example, Example_serialization, Example_merge, Example_precision, Example_insertHash" {
+    let names = hyperloglog.Sketch.new()
+    for name in ["alice", "bob", "charlie", "alice"] { names.insert(name) }
+    assert names.estimate() == 3
+
+    let users = hyperloglog.Sketch.new14()
+    let more_registers = hyperloglog.Sketch.new16()
+    insert_range(mut users, "user-", 0, 100)
+    insert_range(mut more_registers, "user-", 0, 100)
+    assert users.estimate() == 100 && saved_estimate(users)? == 100 && more_registers.estimate() == 100
+
+    let first = hyperloglog.Sketch.new14()
+    let second = hyperloglog.Sketch.new14()
+    insert_range(mut first, "item-", 0, 500)
+    insert_range(mut second, "item-", 250, 750)
+    assert first.estimate() == 500 && second.estimate() == 500
+    first.merge(second)?
+    assert first.estimate() == 750
+
+    let hashed = hyperloglog.Sketch.new()
+    for x in [0x1234_5678_90ab_cdefu64, 0xfedc_ba09_8765_4321, 0x1111_1111_1111_1111] { hashed.insert_hash(x) }
+    assert hashed.estimate() == 3
+}
