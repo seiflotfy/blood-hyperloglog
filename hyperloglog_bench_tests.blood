@@ -1,8 +1,6 @@
-// Mostly ported from https://github.com/axiomhq/hyperloglog at 2543215.
-// Copyright (c) 2021, Axiom, Inc. MIT license, see LICENSE-go-hyperloglog.
+// Copyright (c) 2021, Axiom, Inc. MIT license, see LICENSE.
 //
-// Sizes match the Go benchmark each one names. Random items come from a different generator, so those
-// sketches are alike but not identical. `bench_add_100000000` needs 800 MB for its items.
+// `bench_add_100000000` needs 800 MB for its items.
 namespace hyperloglog.hyperloglog_bench
 
 const SEED: u64 = 88_172_645_463_325_252
@@ -95,13 +93,14 @@ priv fn hll(mut b: std.perf.Bencher, p: u8) -> u64 {
     sk.estimate()
 }
 
-/// The area under `(1 + x)^-q` up to `x`, less a constant, where `e` is `1 - q`. From Go's `math/rand`.
+/// The area under `(1 + x)^-q` up to `x`, less a constant, where `e` is `1 - q`.
 priv fn area(x: f64, e: f64) -> f64 { (1.0 + x).pow(e) / e }
 
 /// The `x` that `area` takes to `y`.
 priv fn area_end(y: f64, e: f64) -> f64 { (e * y).pow(1.0 / e) - 1.0 }
 
-/// A draw from a Zipf distribution with skew `q` over `0..=max`, by rejection as in Go's `math/rand`.
+/// A draw from a Zipf distribution with skew `q` over `0..=max`, by Hörmann and
+/// Derflinger's rejection-inversion.
 priv fn zipf_draw(mut state: u64, q: f64, max: f64) -> u64 {
     let e = 1.0 - q
     let low = area(max + 0.5, e)
@@ -116,7 +115,7 @@ priv fn zipf_draw(mut state: u64, q: f64, max: f64) -> u64 {
 }
 
 /// Inserts one 8-byte item drawn from a Zipf distribution, cycling through a million draws. They all
-/// go in once before the timing starts, so the sketch is as full as Go's gets.
+/// go in once before the timing starts, so the sketch doesn't fill up during it.
 priv fn zipf(mut b: std.perf.Bencher, q: f64, max: f64) -> u64 {
     let bytes = std.bytes.Bytes.new()
     let state = SEED
@@ -165,40 +164,31 @@ priv fn thousand(sparse: bool) -> hyperloglog.Sketch {
     sk
 }
 
-/// Benchmark_HLL_Marshal/precision16_sparse/MarshalBinary
 pub fn bench_marshal_sparse(mut b: std.perf.Bencher) -> u64 { marshal(mut b, thousand(true)) }
 
-/// Benchmark_HLL_Marshal/precision16_dense/MarshalBinary
 pub fn bench_marshal_dense(mut b: std.perf.Bencher) -> u64 { marshal(mut b, thousand(false)) }
 
-/// Benchmark_HLL_Marshal/precision16_sparse/AppendBinary
 pub fn bench_append_sparse(mut b: std.perf.Bencher) -> u64 { append(mut b, thousand(true)) }
 
-/// Benchmark_HLL_Marshal/precision16_dense/AppendBinary
 pub fn bench_append_dense(mut b: std.perf.Bencher) -> u64 { append(mut b, thousand(false)) }
 
-/// Benchmark_UnmarshalBinary/sparse
 pub fn bench_unmarshal_sparse(mut b: std.perf.Bencher) -> u64 { unmarshal(mut b, thousand(true)) }
 
-/// Benchmark_UnmarshalBinary/dense
 pub fn bench_unmarshal_dense(mut b: std.perf.Bencher) -> u64 { unmarshal(mut b, thousand(false)) }
 
-/// Benchmark_UnmarshalBinary/sparse-large
 pub fn bench_unmarshal_sparse_large(mut b: std.perf.Bencher) -> u64 {
-    // Go adds hashes until the compressed list takes 49,152 bytes, which is about this many.
+    // About as many hashes as it takes for the compressed list to reach 49,152 bytes.
     let sk = sketch(16, true)
     insert_random(mut sk, 24_600)
     unmarshal(mut b, sk)
 }
 
-/// Benchmark_Size_New_Sparse
 pub fn bench_new_sparse(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0
     while b.step() { if hyperloglog.Sketch.new16().is_sparse().black_box() { acc += 1 } }
     acc
 }
 
-/// Benchmark_Insert
 pub fn bench_insert(mut b: std.perf.Bencher) -> u64 {
     let sk = hyperloglog.Sketch.new16_no_sparse()
     let bytes = items(65_536)
@@ -211,7 +201,6 @@ pub fn bench_insert(mut b: std.perf.Bencher) -> u64 {
     sk.estimate()
 }
 
-/// BenchmarkEstimateDenseP14
 pub fn bench_estimate_dense(mut b: std.perf.Bencher) -> u64 {
     let sk = hyperloglog.Sketch.new_no_sparse()
     insert_range(mut sk, "estimate-", 16_384)
@@ -220,13 +209,10 @@ pub fn bench_estimate_dense(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
-/// BenchmarkReset/sketch-16/sparse
 pub fn bench_reset_sparse(mut b: std.perf.Bencher) -> u64 { reuse(mut b, hyperloglog.Sketch.new16(), 100) }
 
-/// BenchmarkReset/sketch-16/dense
 pub fn bench_reset_dense(mut b: std.perf.Bencher) -> u64 { reuse(mut b, hyperloglog.Sketch.new16_no_sparse(), 1000) }
 
-/// BenchmarkReset/sketch-16/promoted
 pub fn bench_reset_promoted(mut b: std.perf.Bencher) -> u64 {
     let sk = hyperloglog.Sketch.new16()
     insert_random(mut sk, 100_000)
@@ -234,158 +220,106 @@ pub fn bench_reset_promoted(mut b: std.perf.Bencher) -> u64 {
     reuse(mut b, move sk, 1000)
 }
 
-/// Benchmark_Add_100
 pub fn bench_add_100(mut b: std.perf.Bencher) -> u64 { add(mut b, 100) }
 
-/// Benchmark_Add_1000
 pub fn bench_add_1000(mut b: std.perf.Bencher) -> u64 { add(mut b, 1000) }
 
-/// Benchmark_Add_10000
 pub fn bench_add_10000(mut b: std.perf.Bencher) -> u64 { add(mut b, 10_000) }
 
-/// Benchmark_Add_100000
 pub fn bench_add_100000(mut b: std.perf.Bencher) -> u64 { add(mut b, 100_000) }
 
-/// Benchmark_Add_1000000
 pub fn bench_add_1000000(mut b: std.perf.Bencher) -> u64 { add(mut b, 1_000_000) }
 
-/// Benchmark_Add_10000000
 pub fn bench_add_10000000(mut b: std.perf.Bencher) -> u64 { add(mut b, 10_000_000) }
 
-/// Benchmark_Add_100000000
 pub fn bench_add_100000000(mut b: std.perf.Bencher) -> u64 { add(mut b, 100_000_000) }
 
-/// BenchmarkHll4
 pub fn bench_hll_4(mut b: std.perf.Bencher) -> u64 { hll(mut b, 4) }
 
-/// BenchmarkHll6
 pub fn bench_hll_6(mut b: std.perf.Bencher) -> u64 { hll(mut b, 6) }
 
-/// BenchmarkHll8
 pub fn bench_hll_8(mut b: std.perf.Bencher) -> u64 { hll(mut b, 8) }
 
-/// BenchmarkHll10
 pub fn bench_hll_10(mut b: std.perf.Bencher) -> u64 { hll(mut b, 10) }
 
-/// BenchmarkHll14
 pub fn bench_hll_14(mut b: std.perf.Bencher) -> u64 { hll(mut b, 14) }
 
-/// BenchmarkHll16
 pub fn bench_hll_16(mut b: std.perf.Bencher) -> u64 { hll(mut b, 16) }
 
-/// BenchmarkZipf/s1.1/b3
 pub fn bench_zipf_s1_1_b3(mut b: std.perf.Bencher) -> u64 { zipf(mut b, 1.1, 7.0) }
 
-/// BenchmarkZipf/s1.1/b10
 pub fn bench_zipf_s1_1_b10(mut b: std.perf.Bencher) -> u64 { zipf(mut b, 1.1, 1023.0) }
 
-/// BenchmarkZipf/s1.1/b64
 pub fn bench_zipf_s1_1_b64(mut b: std.perf.Bencher) -> u64 { zipf(mut b, 1.1, 18_446_744_073_709_549_568.0) }
 
-/// BenchmarkZipf/s1.5/b3
 pub fn bench_zipf_s1_5_b3(mut b: std.perf.Bencher) -> u64 { zipf(mut b, 1.5, 7.0) }
 
-/// BenchmarkZipf/s1.5/b10
 pub fn bench_zipf_s1_5_b10(mut b: std.perf.Bencher) -> u64 { zipf(mut b, 1.5, 1023.0) }
 
-/// BenchmarkZipf/s1.5/b64
 pub fn bench_zipf_s1_5_b64(mut b: std.perf.Bencher) -> u64 { zipf(mut b, 1.5, 18_446_744_073_709_549_568.0) }
 
-/// BenchmarkZipf/s2/b3
 pub fn bench_zipf_s2_b3(mut b: std.perf.Bencher) -> u64 { zipf(mut b, 2.0, 7.0) }
 
-/// BenchmarkZipf/s2/b10
 pub fn bench_zipf_s2_b10(mut b: std.perf.Bencher) -> u64 { zipf(mut b, 2.0, 1023.0) }
 
-/// BenchmarkZipf/s2/b64
 pub fn bench_zipf_s2_b64(mut b: std.perf.Bencher) -> u64 { zipf(mut b, 2.0, 18_446_744_073_709_549_568.0) }
 
-/// BenchmarkZipf/s5/b3
 pub fn bench_zipf_s5_b3(mut b: std.perf.Bencher) -> u64 { zipf(mut b, 5.0, 7.0) }
 
-/// BenchmarkZipf/s5/b10
 pub fn bench_zipf_s5_b10(mut b: std.perf.Bencher) -> u64 { zipf(mut b, 5.0, 1023.0) }
 
-/// BenchmarkZipf/s5/b64
 pub fn bench_zipf_s5_b64(mut b: std.perf.Bencher) -> u64 { zipf(mut b, 5.0, 18_446_744_073_709_549_568.0) }
 
-/// Benchmark_Merge/size1=100/size2=100
 pub fn bench_merge_100_100(mut b: std.perf.Bencher) -> u64 { merge(mut b, 100, 100) }
 
-/// Benchmark_Merge/size1=100/size2=10000
 pub fn bench_merge_100_10000(mut b: std.perf.Bencher) -> u64 { merge(mut b, 100, 10_000) }
 
-/// Benchmark_Merge/size1=100/size2=1000000
 pub fn bench_merge_100_1000000(mut b: std.perf.Bencher) -> u64 { merge(mut b, 100, 1_000_000) }
 
-/// Benchmark_Merge/size1=10000/size2=100
 pub fn bench_merge_10000_100(mut b: std.perf.Bencher) -> u64 { merge(mut b, 10_000, 100) }
 
-/// Benchmark_Merge/size1=10000/size2=10000
 pub fn bench_merge_10000_10000(mut b: std.perf.Bencher) -> u64 { merge(mut b, 10_000, 10_000) }
 
-/// Benchmark_Merge/size1=10000/size2=1000000
 pub fn bench_merge_10000_1000000(mut b: std.perf.Bencher) -> u64 { merge(mut b, 10_000, 1_000_000) }
 
-/// Benchmark_Merge/size1=1000000/size2=100
 pub fn bench_merge_1000000_100(mut b: std.perf.Bencher) -> u64 { merge(mut b, 1_000_000, 100) }
 
-/// Benchmark_Merge/size1=1000000/size2=10000
 pub fn bench_merge_1000000_10000(mut b: std.perf.Bencher) -> u64 { merge(mut b, 1_000_000, 10_000) }
 
-/// Benchmark_Merge/size1=1000000/size2=1000000
 pub fn bench_merge_1000000_1000000(mut b: std.perf.Bencher) -> u64 { merge(mut b, 1_000_000, 1_000_000) }
 
-/// Benchmark_MarshalBinary/Precision_12/Size_100/Sparse
 pub fn bench_marshal_p12_100_sparse(mut b: std.perf.Bencher) -> u64 { marshal_range(mut b, 12, 100, true) }
 
-/// Benchmark_MarshalBinary/Precision_12/Size_100/NoSparse
 pub fn bench_marshal_p12_100_no_sparse(mut b: std.perf.Bencher) -> u64 { marshal_range(mut b, 12, 100, false) }
 
-/// Benchmark_MarshalBinary/Precision_12/Size_10000/Sparse
 pub fn bench_marshal_p12_10000_sparse(mut b: std.perf.Bencher) -> u64 { marshal_range(mut b, 12, 10_000, true) }
 
-/// Benchmark_MarshalBinary/Precision_12/Size_10000/NoSparse
 pub fn bench_marshal_p12_10000_no_sparse(mut b: std.perf.Bencher) -> u64 { marshal_range(mut b, 12, 10_000, false) }
 
-/// Benchmark_MarshalBinary/Precision_12/Size_1000000/Sparse
 pub fn bench_marshal_p12_1000000_sparse(mut b: std.perf.Bencher) -> u64 { marshal_range(mut b, 12, 1_000_000, true) }
 
-/// Benchmark_MarshalBinary/Precision_12/Size_1000000/NoSparse
 pub fn bench_marshal_p12_1000000_no_sparse(mut b: std.perf.Bencher) -> u64 { marshal_range(mut b, 12, 1_000_000, false) }
 
-/// Benchmark_MarshalBinary/Precision_14/Size_100/Sparse
 pub fn bench_marshal_p14_100_sparse(mut b: std.perf.Bencher) -> u64 { marshal_range(mut b, 14, 100, true) }
 
-/// Benchmark_MarshalBinary/Precision_14/Size_100/NoSparse
 pub fn bench_marshal_p14_100_no_sparse(mut b: std.perf.Bencher) -> u64 { marshal_range(mut b, 14, 100, false) }
 
-/// Benchmark_MarshalBinary/Precision_14/Size_10000/Sparse
 pub fn bench_marshal_p14_10000_sparse(mut b: std.perf.Bencher) -> u64 { marshal_range(mut b, 14, 10_000, true) }
 
-/// Benchmark_MarshalBinary/Precision_14/Size_10000/NoSparse
 pub fn bench_marshal_p14_10000_no_sparse(mut b: std.perf.Bencher) -> u64 { marshal_range(mut b, 14, 10_000, false) }
 
-/// Benchmark_MarshalBinary/Precision_14/Size_1000000/Sparse
 pub fn bench_marshal_p14_1000000_sparse(mut b: std.perf.Bencher) -> u64 { marshal_range(mut b, 14, 1_000_000, true) }
 
-/// Benchmark_MarshalBinary/Precision_14/Size_1000000/NoSparse
 pub fn bench_marshal_p14_1000000_no_sparse(mut b: std.perf.Bencher) -> u64 { marshal_range(mut b, 14, 1_000_000, false) }
 
-/// Benchmark_MarshalBinary/Precision_16/Size_100/Sparse
 pub fn bench_marshal_p16_100_sparse(mut b: std.perf.Bencher) -> u64 { marshal_range(mut b, 16, 100, true) }
 
-/// Benchmark_MarshalBinary/Precision_16/Size_100/NoSparse
 pub fn bench_marshal_p16_100_no_sparse(mut b: std.perf.Bencher) -> u64 { marshal_range(mut b, 16, 100, false) }
 
-/// Benchmark_MarshalBinary/Precision_16/Size_10000/Sparse
 pub fn bench_marshal_p16_10000_sparse(mut b: std.perf.Bencher) -> u64 { marshal_range(mut b, 16, 10_000, true) }
 
-/// Benchmark_MarshalBinary/Precision_16/Size_10000/NoSparse
 pub fn bench_marshal_p16_10000_no_sparse(mut b: std.perf.Bencher) -> u64 { marshal_range(mut b, 16, 10_000, false) }
 
-/// Benchmark_MarshalBinary/Precision_16/Size_1000000/Sparse
 pub fn bench_marshal_p16_1000000_sparse(mut b: std.perf.Bencher) -> u64 { marshal_range(mut b, 16, 1_000_000, true) }
 
-/// Benchmark_MarshalBinary/Precision_16/Size_1000000/NoSparse
 pub fn bench_marshal_p16_1000000_no_sparse(mut b: std.perf.Bencher) -> u64 { marshal_range(mut b, 16, 1_000_000, false) }

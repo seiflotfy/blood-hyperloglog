@@ -1,5 +1,4 @@
-// Follows https://github.com/axiomhq/hyperloglog at 2543215, function by function.
-// Copyright (c) 2021, Axiom, Inc. MIT license, see LICENSE-go-hyperloglog.
+// Copyright (c) 2021, Axiom, Inc. MIT license, see LICENSE.
 namespace hyperloglog
 
 /// Counts distinct items approximately, in a fixed amount of memory.
@@ -7,8 +6,7 @@ namespace hyperloglog
 /// A new sketch is sparse: it keeps a compact list of hashes and counts almost exactly. Once that list would
 /// outgrow `2^precision` bytes, the sketch turns dense and keeps one byte for each of `2^precision` registers.
 ///
-/// Functions have the names and results of Go's `hyperloglog`, in snake case. The hash is fixed, so someone who
-/// picks the items can skew the estimate.
+/// The hash is fixed, so someone who picks the items can skew the estimate.
 ///
 /// `regs` is empty while the sketch is sparse. `tmp_set` and `sparse_list` are empty once it is dense.
 pub struct Sketch {
@@ -19,15 +17,15 @@ pub struct Sketch {
     priv regs: Vec<u8>
 }
 
-/// Why a function failed. Shown in text, it is Go's error message.
+/// Why a function failed. Shown in text, it is `message`.
 @derive(Eq)
 pub struct Error {
     pub kind: Error.Kind
-    /// What was wrong and where, in the same words as Go.
+    /// What was wrong and where.
     pub message: str
 }
 
-/// The kinds of failure, one for each of Go's error values.
+/// The kinds of failure.
 @derive(Copy, Eq, Show)
 pub enum Error.Kind {
     /// The input ended early.
@@ -123,14 +121,14 @@ pub fn Sketch.estimate(mut sk: Sketch) -> u64 {
     (alpha(m) * m * (m - zeros) / (sum + beta(sk.p, zeros)) + 0.5).to_u64()
 }
 
-/// The sketch in Go's binary format. See `append_binary`.
+/// The sketch in binary. See `append_binary`.
 pub fn Sketch.marshal_binary(sk: Sketch) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     sk.append_binary(mut out)
     out.into_vec()
 }
 
-/// Adds the sketch to the end of `out` in Go's binary format, version 2.
+/// Adds the sketch to the end of `out` in version 2 of the binary format.
 ///
 /// The format doesn't say where it ends, and `unmarshal_binary` rejects anything after it, so store the length
 /// if you add more. Sketches that counted the same items can still have different bytes.
@@ -164,7 +162,7 @@ pub fn Sketch.append_binary(sk: Sketch, mut out: std.bytes.Bytes) {
     }
 }
 
-/// Replaces the sketch with the one in `bytes`, which must hold nothing else. Reads versions 1 and 2 of Go's
+/// Replaces the sketch with the one in `bytes`, which must hold nothing else. Reads versions 1 and 2 of the
 /// format. On failure, leaves the sketch unchanged.
 ///
 /// The first four bytes are the version, the precision, a number to add to each version 1 register, and 1 if
@@ -258,7 +256,7 @@ priv fn empty(p: u8, sparse: bool) -> Sketch {
     }
 }
 
-/// Go's text for each kind, which ends the message of every error of that kind.
+/// The text for each kind, which ends the message of every error of that kind.
 priv fn reason(kind: Error.Kind) -> str {
     match kind {
         .TooShort => "too short binary"
@@ -424,8 +422,8 @@ priv fn insert_key(mut regs: Vec<u8>, key: u32, p: u8) {
     regs[i] = std.num.max(regs[i], rho)
 }
 
-/// A hash set of sparse keys. `marshal_binary` writes the keys in slot order, so this lays them out as Go's
-/// `github.com/kamstrup/intmap` does, to write the same bytes.
+/// A hash set of sparse keys. `marshal_binary` writes the keys in slot order, so this lays them out as
+/// `github.com/kamstrup/intmap` does. Another layout would save the same sketch as different bytes.
 priv struct KeySet {
     /// A power of two long. Zero marks a free slot.
     slots: Vec<u32>
@@ -587,7 +585,7 @@ priv fn read_list(bytes: [u8], p: u8) -> KeyList fails { Error } {
     list
 }
 
-/// MetroHash64 with Go's seed, 1337.
+/// MetroHash64 with the seed 1337. With another seed, adding to a saved sketch would miscount.
 @overflow(wrap)
 priv fn hash(item: [u8]) -> u64 {
     let len = item.len()
